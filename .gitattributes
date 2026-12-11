@@ -1,2 +1,4 @@
 # Proposals pin the SHA-256 of these files' bytes; keep line endings stable on every OS.
 examples/** text eol=lf
+vault-template/** text eol=lf
+schemas/** text eol=lf
