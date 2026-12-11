@@ -231,24 +231,22 @@ def _skip_file(name: str) -> bool:
 
 def walk(top: str, report: Report):
     """Yield the paths below top (relative to it, with "/"), skipping SKIP_DIRS and
-    SKIP_DIR_GLOBS folders. Symlinked folders are counted as skipped, not entered. A
-    folder that cannot be listed is a walk-failed error (exit 2), never skipped quietly."""
+    SKIP_DIR_GLOBS folders. A symlinked folder is yielded itself (so its name is scanned;
+    reading it is then skipped as a symlink), never entered. A folder that cannot be
+    listed is a walk-failed error (exit 2), never skipped quietly."""
     def failed(error: OSError) -> None:
         where = os.path.relpath(error.filename or top, top).replace(os.sep, "/")
         report.errors.append((where, 0, "walk-failed"))
 
     for dirpath, dirnames, filenames in os.walk(top, onerror=failed, followlinks=False):
-        keep = []
+        keep, links = [], []
         for name in sorted(dirnames):
             if _skip_dir(name):
                 continue
-            if os.path.islink(os.path.join(dirpath, name)):
-                report.skipped["symlink"] += 1
-                continue
-            keep.append(name)
+            (links if os.path.islink(os.path.join(dirpath, name)) else keep).append(name)
         dirnames[:] = keep
         rel_dir = os.path.relpath(dirpath, top)
-        for name in sorted(filenames):
+        for name in sorted(filenames + links):
             if not _skip_file(name):
                 rel = name if rel_dir == "." else os.path.join(rel_dir, name)
                 yield rel.replace(os.sep, "/")
@@ -442,8 +440,9 @@ def _explicit(given: str, root: str, vroot, deny_real: str, report: Report):
     any symlink and shown repo-relative, so allow-list entries apply to them."""
     if not os.path.lexists(given):
         raise Usage("path-missing")
-    if os.path.islink(given):
-        report.skipped["symlink"] += 1
+    if os.path.islink(given):  # never followed, but its name is scanned
+        rel = _inside(given, root)
+        yield (given if rel is None else rel), None, "symlink"
         return
     if os.path.isdir(given):
         files = [os.path.join(given, rel) for rel in walk(given, report)]

@@ -17,4 +17,6 @@ python3 path/to/shared-brain/tools/brain_new_intake.py --vault path/to/vault \
     --source "Chat with Alex about the launch" --body-file note-body.md
 ```
 
-- Without Python, write the note by hand in the format shown in `skill/brain/SKILL.md`.
+- Without Python, write the note by hand in the format shown in `skill/brain/SKILL.md`, but
+  only on a vault that no other machine shares; on a synced vault (Obsidian Sync or git),
+  intake goes through `brain_new_intake.py` only (see `docs/agent-hosts.md`).

@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest import mock
 
 import _util  # noqa: F401
-import brain_lint_privacy as blp
 import brain_new_intake as bni
 import brain_publish as bp
 import brain_validate as bv
@@ -32,10 +31,7 @@ SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache
 USER_DOCS = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "docs", "vault-template", "skill",
              "curator"]
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-LINK_RE = re.compile(r"!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|(?:[^()\s]|\([^()\s]*\))+)"
-                     r"(?:\s+\"[^\"\n]*\")?\s*\)")
 HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 GITIGNORE = [".obsidian/workspace*", ".obsidian/cache", ".trash/", ".tmp-*", ".DS_Store",
              ".brain-privacy-deny.local"]
@@ -54,7 +50,7 @@ def md_files() -> list[Path]:
 
 
 def prose_lines(text: str) -> list[str]:
-    """The lines outside fenced code blocks, with inline code spans blanked."""
+    """The lines outside fenced code blocks."""
     out, fence = [], None
     for line in text.splitlines():
         m = FENCE_RE.match(line)
@@ -65,7 +61,7 @@ def prose_lines(text: str) -> list[str]:
             if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
                 fence = None
             continue
-        out.append(CODE_RE.sub("`code`", line))
+        out.append(line)
     return out
 
 
@@ -89,9 +85,66 @@ def anchors(path: Path) -> set[str]:
     return set(seen)
 
 
+def _destination(line: str, i: int) -> tuple[str | None, int]:
+    """(destination, index after the closing ')') of the inline link tail starting at
+    line[i] (right after '](') as CommonMark reads it: a <...> destination, or one with
+    escapes and balanced parentheses, then an optional "...", '...' or (...) title;
+    (None, i) when the ')' is not on this line."""
+    n = len(line)
+    while i < n and line[i] in " \t":
+        i += 1
+    start = i
+    if i < n and line[i] == "<":
+        end = line.find(">", i)
+        if end < 0:
+            return None, start
+        dest, i = line[i + 1:end], end + 1
+    else:
+        depth = 0
+        while i < n and line[i] not in " \t" and not (line[i] == ")" and not depth):
+            depth += {"(": 1, ")": -1}.get(line[i], 0)
+            i += 2 if line[i] == "\\" else 1
+        dest = line[start:i]
+    while i < n and line[i] in " \t":
+        i += 1
+    if i < n and line[i] in "\"'(":
+        end = line.find(")" if line[i] == "(" else line[i], i + 1)
+        i = n if end < 0 else end + 1
+        while i < n and line[i] in " \t":
+            i += 1
+    return (dest, i + 1) if i < n and line[i] == ")" else (None, start)
+
+
+def line_links(line: str) -> list[str]:
+    """Inline link destinations of one line, read left to right: a backtick run opens a
+    code span that closes at the next run of the same length (so a link inside a span
+    is code), and a '](' is a link only after an unescaped '['."""
+    out, i, n, openers = [], 0, len(line), 0
+    while i < n:
+        c = line[i]
+        if c == "\\":
+            i += 2
+        elif c == "`":
+            run = re.match(r"`+", line[i:]).group()
+            close = re.compile(r"(?<!`)" + run + r"(?!`)").search(line, i + len(run))
+            i = close.end() if close else i + len(run)
+        elif c == "[":
+            openers += 1
+            i += 1
+        elif c == "]" and openers:
+            openers -= 1
+            dest, end = _destination(line, i + 2) if line.startswith("](", i) else (None, 0)
+            if dest is not None:
+                out.append(dest)
+            i = max(end, i + 1)
+        else:
+            i += 1
+    return out
+
+
 def links(path: Path) -> list[str]:
-    return [m.group(1).strip("<>") for line in prose_lines(path.read_text(encoding="utf-8"))
-            for m in LINK_RE.finditer(line)]
+    return [dest for line in prose_lines(path.read_text(encoding="utf-8"))
+            for dest in line_links(line)]
 
 
 class DocLinkTests(unittest.TestCase):
@@ -127,6 +180,16 @@ class DocLinkTests(unittest.TestCase):
                             "```\n[fenced](d.md)\n```\n", encoding="utf-8")
             self.assertEqual(links(page), ["#top", "b.md"])
             self.assertEqual(anchors(page), {"top"})
+
+    def test_links_are_read_left_to_right(self):
+        """The sample docs/proposal-spec.md once had: single backticks pairing across two
+        examples left a real link whose destination is a(b)c` (no such file)."""
+        old_sample = ("a link destination (`[x](a`b)`, also with balanced parentheses as in"
+                      " `[x](a(b)c`)`, a `<...>` destination)")
+        self.assertEqual(line_links(old_sample), ["a(b)c`"])
+        self.assertEqual(line_links("``[x](a`b)`` and [y](<c d.md> \"t\") [z](e(f).md)"),
+                         ["c d.md", "e(f).md"])
+        self.assertEqual(line_links("\\[a](b.md) and ` [c](d.md) `"), [])
 
 
 class PrePublicTests(unittest.TestCase):
@@ -167,10 +230,20 @@ class PrePublicTests(unittest.TestCase):
             self.assertIn("'" + pattern + "'", git_doc)
 
 
-def agent_script() -> str:
-    """The agent sync script exactly as docs/setup-git-sync.md shows it."""
+AGENT = "# brain-sync-agent.sh"
+PUBLISHER = "# brain-sync-publisher.sh"
+RECOVER = "# on the agent machine: the publisher's version wins"
+
+
+def doc_script(marker: str) -> str:
+    """The ```sh block of docs/setup-git-sync.md holding marker, exactly as shown there
+    (the indentation of a block inside a list item removed)."""
     text = (ROOT / "docs" / "setup-git-sync.md").read_text(encoding="utf-8")
-    return re.search(r"```sh\n(#!/bin/sh\n# brain-sync-agent\.sh.*?)```", text, re.S).group(1)
+    for m in re.finditer(r"^( *)```sh\n(.*?)^\1```", text, re.S | re.M):
+        body = "".join(line[len(m.group(1)):] for line in m.group(2).splitlines(True))
+        if marker in body:
+            return body
+    raise AssertionError(f"no sh block with {marker!r}")
 
 
 def proposal_text(pid: str, eid: str, intake_rel: str, intake_sha: str, op: dict) -> str:
@@ -244,17 +317,45 @@ class GitSyncTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
         return done
 
-    def run_agent_script(self) -> None:
-        script = self.base / "brain-sync-agent.sh"
-        script.write_text(agent_script(), encoding="utf-8")
+    def run_doc(self, marker: str, clone: Path, check: bool = True):
+        """Run a script from the git guide with sh, as the machine of clone: $HOME is the
+        folder holding that clone (my-brain) and the tools checkout (shared-brain, a
+        symlink to this repo); the identity is given as the env form of -c."""
+        script = self.base / "doc-script.sh"
+        script.write_text(doc_script(marker), encoding="utf-8")
+        home = clone.parent
+        if not (home / "shared-brain").exists():
+            os.symlink(ROOT, home / "shared-brain")
+        name = "Alex" if clone == self.a else "Sam"
         pairs = [("commit.gpgsign", "false"), ("core.hooksPath", str(self.base / "no-hooks")),
-                 ("user.name", "Sam"), ("user.email", "sam" + AT + "example.test")]
-        env = dict(os.environ, GIT_CONFIG_COUNT=str(len(pairs)))  # the env form of -c
+                 ("user.name", name), ("user.email", name.lower() + AT + "example.test")]
+        env = dict(os.environ, HOME=str(home), GIT_CONFIG_COUNT=str(len(pairs)))
         for i, (key, value) in enumerate(pairs):
             env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
         done = subprocess.run(["sh", str(script)], cwd=self.base, env=env,
                               capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        if check:
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done
+
+    def run_agent_script(self) -> None:
+        self.run_doc(AGENT, self.b)
+
+    def remote_log(self) -> list[str]:
+        return self.git(self.base, "--git-dir", str(self.remote), "log", "--format=%an %s",
+                        "main").stdout.splitlines()
+
+    def proposal(self, note: str, pid: str = "acme-launch-signed-off") -> dict:
+        """An auto_apply proposal on the publisher machine citing note; returns its op."""
+        target = (self.a / PROJECT).read_bytes()
+        op = {"op": "append_under_heading", "path": PROJECT,
+              "heading": "## Completed and verified",
+              "expected_sha256": hashlib.sha256(target).hexdigest(),
+              "text": "- 2026-01-16: Launch checklist signed off. (verified_direct, checklist)"}
+        (self.a / f"intake/proposals/2026-01-16-{pid}.md").write_text(proposal_text(
+            pid, EID_B, note, hashlib.sha256((self.a / note).read_bytes()).hexdigest(), op),
+            encoding="utf-8")
+        return op
 
     def intake(self, clone: Path, eid: str, agent: str) -> str:
         code, out = quiet(bni.main, ["--vault", str(clone), "--agent", agent, "--scope",
@@ -276,38 +377,45 @@ class GitSyncTests(unittest.TestCase):
         self.run_agent_script()  # nothing new: still clean, nothing committed
         self.assertEqual(self.git(self.b, "status", "--porcelain").stdout, "")
 
-        self.git(self.a, "pull", "-q", "--rebase")
+        self.git(self.a, "pull", "-q", "--rebase")  # the curator works on what arrived
         self.assertTrue((self.a / note).is_file())
-        self.assert_strict(self.a)
-        target = (self.a / PROJECT).read_bytes()
-        op = {"op": "append_under_heading", "path": PROJECT,
-              "heading": "## Completed and verified", "expected_sha256": None,
-              "text": "- 2026-01-16: Launch checklist signed off. (verified_direct, checklist)"}
-        op["expected_sha256"] = hashlib.sha256(target).hexdigest()
-        rel = "intake/proposals/2026-01-16-acme-launch-signed-off.md"
-        (self.a / rel).write_text(proposal_text(
-            "acme-launch-signed-off", EID_B, note,
-            hashlib.sha256((self.a / note).read_bytes()).hexdigest(), op), encoding="utf-8")
-        code, out = quiet(bp.main, ["--vault", str(self.a), "--json"])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(json.loads(out.split("\nbrain_publish")[0])["counts"]["applied"], 1)
-        self.assertEqual(quiet(blp.main, ["--root", str(self.a)])[0], 0)
-        self.git(self.a, "add", "-A")
-        self.git(self.a, "commit", "-q", "-m", "publish: notes, proposals and receipts")
-        self.git(self.a, "push", "-q")
+        op = self.proposal(note)
+        self.run_doc(PUBLISHER, self.a)  # publish, lint and validate, commit, push
 
         self.run_agent_script()  # the agent machine pulls on its next run
         for clone in (self.a, self.b):
             with self.subTest(clone=clone.parent.name):
                 self.assert_strict(clone)
+                self.assertEqual(self.git(clone, "status", "--porcelain").stdout, "")
         receipts = (self.b / bp.RECEIPTS).read_text(encoding="utf-8")
         row = next(line for line in receipts.splitlines() if line.startswith(f"| {EID_B} |"))
         self.assertIn("| applied | acme-launch-signed-off |", row)
         self.assertIn(op["text"], (self.b / PROJECT).read_text(encoding="utf-8"))
         self.assertTrue((self.b / bp.LEDGER).is_file())
-        log = self.git(self.b, "log", "--format=%an %s").stdout.splitlines()
-        self.assertEqual(log[:2], ["Alex publish: notes, proposals and receipts",
-                                   "Sam intake: new notes"])
+        self.assertEqual(self.remote_log()[:2], ["Alex publish: notes, proposals and receipts",
+                                                 "Sam intake: new notes"])
+
+    def test_publisher_script_stops_before_pushing_a_problem(self):
+        start = self.remote_log()
+        email = "sam.ops" + AT + "acme-mail.example"
+        leak = ("---\ntitle: Contacts\ndate: 2026-01-16\ntype: project\n"
+                "category: projects\n---\n\n# Contacts\n\nWrite to " + email + ".\n")
+        (self.a / "projects" / "contacts.md").write_text(leak, encoding="utf-8")
+        done = self.run_doc(PUBLISHER, self.a, check=False)  # the lint stops it
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("privacy-email-address", done.stdout)
+        self.assertNotIn(email, done.stdout + done.stderr)
+        self.assertEqual(self.remote_log(), start)
+        (self.a / "projects" / "contacts.md").unlink()
+        self.git(self.a, "reset", "-q")
+
+        bad = self.a / "intake" / "proposals" / "2026-01-16-acme-broken.md"
+        bad.write_text("---\nstatus: pending\n---\n\nNot a proposal.\n", encoding="utf-8")
+        done = self.run_doc(PUBLISHER, self.a, check=False)  # brain_publish.py exits 1
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.remote_log(), start)
+        self.assertEqual(self.git(self.a, "log", "--format=%s").stdout.splitlines(),
+                         ["Start the shared-brain vault"])
 
     def test_concurrent_intake_never_conflicts(self):
         notes = {self.a: self.intake(self.a, EID_A, "scheduler"),
@@ -327,19 +435,66 @@ class GitSyncTests(unittest.TestCase):
                 self.assertEqual(self.git(clone, "status", "--porcelain").stdout, "")
                 self.assert_strict(clone)
 
-    def test_agent_script_refuses_anything_but_new_intake_notes(self):
-        with open(self.b / PROJECT, "a", encoding="utf-8") as f:
-            f.write("\nEdited on an agent machine.\n")
-        (self.b / "intake" / "README.md").write_text("changed\n", encoding="utf-8")
-        script = self.base / "brain-sync-agent.sh"
-        script.write_text(agent_script(), encoding="utf-8")
-        done = subprocess.run(["sh", str(script)], cwd=self.base, capture_output=True,
-                              text=True, check=False)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("refusing", done.stderr)
+    def assert_agent_refuses(self, why: str) -> None:
+        start = self.remote_log()
+        done = self.run_doc(AGENT, self.b, check=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("brain-sync: refusing: " + why, done.stderr)
         self.assertEqual(self.git(self.b, "log", "--format=%s").stdout.splitlines(),
                          ["Start the shared-brain vault"])
+        self.assertEqual(self.remote_log(), start)
         self.assertFalse((self.base / "tmp" / "brain-sync-agent.lock").exists())
+
+    def test_agent_script_refuses_anything_but_new_intake_notes(self):
+        cases = {
+            "edited": lambda: (self.b / "intake" / "README.md").write_text("changed\n"),
+            "not a note name": lambda: (self.b / "intake" / "notes.md").write_text("# x\n"),
+            "a proposal": lambda: (self.b / "intake" / "proposals" / "2026-01-16-x.md"
+                                   ).write_text("# x\n"),
+            "a symlink": lambda: os.symlink(
+                "README.md", self.b / "intake" / f"2026-01-15-{EID_A}-coder.md"),
+        }
+        with open(self.b / PROJECT, "a", encoding="utf-8") as f:
+            f.write("\nEdited on an agent machine.\n")  # not staged: never committed
+        for name, make in cases.items():
+            with self.subTest(case=name):
+                make()
+                self.assert_agent_refuses("something other than new intake notes")
+                self.git(self.b, "reset", "-q")
+                self.git(self.b, "checkout", "-q", "--", "intake/")
+                self.git(self.b, "clean", "-qfd", "--", "intake/")
+
+    def test_agent_script_refuses_a_note_with_a_private_value(self):
+        note = self.b / self.intake(self.b, EID_B, "coder")
+        with open(note, "a", encoding="utf-8") as f:  # edited by hand after the writer
+            f.write("- Ask sam.ops" + AT + "acme-mail.example. (reported_claim, chat)\n")
+        self.assert_agent_refuses(note.relative_to(self.b).as_posix()
+                                  + " does not pass the validator")
+
+    def test_conflict_recovery_keeps_the_publishers_version_and_new_notes(self):
+        note = self.intake(self.b, EID_B, "coder")
+        with open(self.b / PROJECT, "a", encoding="utf-8") as f:
+            f.write("\nEdited on an agent machine.\n")
+        self.git(self.b, "add", "-A")
+        self.git(self.b, "commit", "-q", "-m", "a commit an agent should never make")
+        with open(self.a / PROJECT, "a", encoding="utf-8") as f:
+            f.write("\nPublished on the publisher machine.\n")
+        self.git(self.a, "commit", "-q", "-am", "publish: notes, proposals and receipts")
+        self.git(self.a, "push", "-q")
+        self.assertNotEqual(self.git(self.b, "pull", "-q", "--rebase", check=False).returncode,
+                            0)  # the conflict
+
+        self.run_doc(RECOVER, self.b)
+        self.assertEqual((self.b / PROJECT).read_bytes(), (self.a / PROJECT).read_bytes())
+        self.assertTrue((self.b / note).is_file())
+        self.run_agent_script()
+        self.git(self.a, "pull", "-q", "--rebase")
+        self.assertTrue((self.a / note).is_file())
+        self.assertEqual(self.remote_log()[0], "Sam intake: new notes")
+        for clone in (self.a, self.b):
+            with self.subTest(clone=clone.parent.name):
+                self.assert_strict(clone)
+                self.assertEqual(self.git(clone, "status", "--porcelain").stdout, "")
 
 
 if __name__ == "__main__":

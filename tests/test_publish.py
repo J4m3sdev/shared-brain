@@ -285,13 +285,14 @@ class DuplicateTests(Vault):
         self.assertEqual(results[again]["status"], "skipped_duplicate")
         self.assertEqual(results[again]["findings"], [{"rule": "events-applied", "op": None}])
         self.assert_untouched(before, [again])
-        # The applied proposal set back to pending is a duplicate by proposal_id.
+        # The applied proposal set back to pending no longer matches its applied record
+        # (slice 4 fix round: a record counts only while its file is unchanged), so it is
+        # not a proven duplicate; it is still never applied again (its target moved on).
         self.write(first, self.read(first).decode().replace("status: applied",
                                                             "status: pending"))
         before = snapshot(self.vault)
         code, results, _ = self.results()
-        self.assertEqual(results[first]["status"], "skipped_duplicate")
-        self.assertEqual(results[first]["findings"], [{"rule": "proposal-applied", "op": None}])
+        self.assertEqual(results[first]["status"], "stale_hash")
         self.assert_untouched(before, [first])
 
 

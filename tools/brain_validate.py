@@ -10,6 +10,7 @@ privacy pattern table that other tools can import.
 from __future__ import annotations
 
 import argparse
+import bisect
 import errno
 import hashlib
 import html
@@ -46,14 +47,27 @@ class Finding:
 
     def format(self) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
-        return (f"{safe_text(self.path)}:{self.line}: [{self.rule}] "
+        return (f"{shown_path(self.path)}:{self.line}: [{self.rule}] "
                 f"{prefix}{safe_text(self.message, None)}")
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        out["path"] = safe_text(self.path)
+        out["path"] = shown_path(self.path)
         out["message"] = safe_text(self.message, None)
         return out
+
+
+REDACTED = "(redacted)"
+
+
+def shown_path(path: str) -> str:
+    """A finding's path for output: as is (escaped), unless it matches a privacy pattern
+    (private_name, the one check for every emitted value); then only its folder, if that
+    is clean, and (redacted) for the rest."""
+    if not private_name(path):
+        return safe_text(path)
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    return (safe_text(folder) + "/" if folder and not private_name(folder) else "") + REDACTED
 
 
 _UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
@@ -828,18 +842,40 @@ _TOKEN_PATTERNS = tuple(
         "ipv4-address", "ipv6-address", "mac-address", "private-hostname", "email-address",
         "home-path"})
 _NAME_SEP_RE = re.compile(r"[-_./\\\s|]")
+# A MAC address at the start of a name part: unlike the text pattern, it may follow a
+# '-' (a dated file name or a prefixed slug) and be followed by any separator.
+_NAME_MAC_RE = re.compile(r"[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z])",
+                          re.IGNORECASE)
 
 
-def name_privacy_hits(value: str) -> set[str]:
+def _any_case(regex):
+    return (re.compile(regex.pattern, regex.flags | re.IGNORECASE)
+            if isinstance(regex, re.Pattern) else regex)
+
+
+_ANY_CASE = tuple((p.name, _any_case(p.regex)) for p in PRIVACY_PATTERNS)
+_ANY_CASE_TOKENS = tuple((p.name, _any_case(p.regex)) for p in _TOKEN_PATTERNS)
+
+
+def name_privacy_hits(value: str, any_case: bool = False) -> set[str]:
     """Names of the privacy patterns that match a short value (a file name, path or
-    slug) as a whole, or (_TOKEN_PATTERNS) right after any separator ('-', '_', '.',
-    '/', '\\', '|' or whitespace). The second part finds a key-shaped value glued to
-    a name, such as a key after the '-' of a dated file name, that a pattern needing a
-    token start would miss in the whole string."""
+    slug) as a whole, or (_TOKEN_PATTERNS, and a MAC address) right after any
+    separator ('-', '_', '.', '/', '\\', '|' or whitespace). The second part finds a
+    key-shaped value glued to a name, such as a key or a MAC address after the '-' of a
+    dated file name, that a pattern needing a token start would miss in the whole
+    string. any_case also tries every pattern ignoring case (for a lowercase slug)."""
     hits = {name for _, name in scan_privacy(value, windows=True)}
-    for m in _NAME_SEP_RE.finditer(value):
-        rest = value[m.end():]
-        hits.update(p.name for p in _TOKEN_PATTERNS if p.regex.match(rest))
+    if any_case:
+        hits.update(name for name, regex in _ANY_CASE if regex.search(value))
+    tokens = (_ANY_CASE_TOKENS if any_case
+              else tuple((p.name, p.regex) for p in _TOKEN_PATTERNS))
+    starts = [0] + [m.end() for m in _NAME_SEP_RE.finditer(value)]
+    for start in starts:
+        rest = value[start:]
+        if _NAME_MAC_RE.match(rest):
+            hits.add("mac-address")
+        if start:
+            hits.update(name for name, regex in tokens if regex.match(rest))
     return hits
 
 
@@ -1080,11 +1116,18 @@ def heading_text(title: str) -> str:
     return " ".join(_INLINE_ESCAPE_RE.sub(decode, title).split())
 
 
+# Link syntax in a heading: [text](destination), [text][label], <autolink>; the text is
+# what a reader sees.
+_HEADING_LINK_RE = re.compile(r"\]\((?:[^()]|\([^()]*\))*\)|\]\[[^\]]*\]|[\[\]<>]")
+
+
 def heading_key(title: str) -> str:
-    """The key two headings must not share: heading_text without emphasis or code
-    markers ('*', '_', '`', '~'), case-folded, so 'Claims &amp; Provenance', 'Claims \\&
-    Provenance' and '*claims* & provenance' are all one heading."""
-    return " ".join(re.sub(r"[*_`~]", "", heading_text(title)).casefold().split())
+    """The key two headings must not share: heading_text without link syntax (a link
+    or autolink counts as its text) and without emphasis or code markers ('*', '_',
+    '`', '~'), case-folded, so 'Claims &amp; Provenance', 'Claims \\& Provenance',
+    '*claims* & provenance' and '[Claims & Provenance](guide)' are all one heading."""
+    text = _HEADING_LINK_RE.sub("", heading_text(title))
+    return " ".join(re.sub(r"[*_`~]", "", text).casefold().split())
 
 
 def atx_heading(line: str) -> tuple[int, str] | None:
@@ -1101,8 +1144,9 @@ def atx_heading(line: str) -> tuple[int, str] | None:
 
 def _heading_shape_findings(path: str, body: str, body_line: int) -> list[Finding]:
     """Headings a renderer shows that the section parser would not split on: Setext
-    headings (text underlined with '=' or '-') and level 1 or 2 headings inside a list
-    item or blockquote. They are rejected, never guessed at."""
+    headings (text underlined with '=' or '-') and headings of any level inside a list
+    item or blockquote (an indented line after a list item counts as inside it). They
+    are rejected, never guessed at."""
     lines = body.split("\n")
     code = _code_lines(lines)
     findings = []
@@ -1118,8 +1162,10 @@ def _heading_shape_findings(path: str, body: str, body_line: int) -> list[Findin
         indent = len(expanded) - len(expanded.lstrip(" "))
         if m:
             content = line[m.end():]  # after quote or list markers
-        elif in_list and indent >= 4 and not _is_blank(line):
-            content = line.lstrip(" \t")  # a continuation line of a list item
+        elif in_list and indent >= 1 and not _is_blank(line):
+            # A continuation line of a list item: any indentation may put it inside the
+            # item (two columns do after '- '), so it is read as the item's content.
+            content = line.lstrip(" \t")
         else:
             content = None  # an ordinary line
         if _is_blank(line):
@@ -1148,11 +1194,10 @@ def _heading_shape_findings(path: str, body: str, body_line: int) -> list[Findin
                                     "a line of '=' or '-' under text inside a list item or"
                                     " quote is a heading; use '## ' headings"))
             continue
-        nested = atx_heading(content)
-        if nested is not None and nested[0] <= 2:
+        if atx_heading(content) is not None:
             findings.append(Finding(path, body_line + i, "ambiguous-heading",
-                                    "a '#' or '##' heading inside a list item or quote; put"
-                                    " section headings at the start of a line"))
+                                    "a heading inside a list item or quote; put headings at"
+                                    " the start of a line"))
     return findings
 
 
@@ -1208,9 +1253,10 @@ def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[
     comment this validator did not see open), html-block for anything else; and
     obsidian-comment for '%%'.
 
-    `Code spans` and autolinks are masked first. A span may continue on the next line of
-    a paragraph, so after a line with an unmatched backtick run the rest of that
-    paragraph is checked without masking code spans."""
+    `Code spans` and autolinks are masked first (_mask_spans: left to right, links
+    after a real '[' opener). A span, a link's text or its title may continue on the
+    next line of a paragraph, so after a line with an unmatched backtick run or an
+    ambiguous link the rest of that paragraph is checked without masking code spans."""
     lines = body.split("\n")
     findings: list[Finding] = []
     trust_spans = True
@@ -1218,8 +1264,8 @@ def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[
         if is_code or _is_blank(line):
             trust_spans = True
             continue
-        masked = _mask_markup_line(line) if trust_spans else line
-        trust_spans = trust_spans and "`" not in masked
+        masked, ambiguous = _mask_markup_line(line) if trust_spans else (line, True)
+        trust_spans = trust_spans and not ambiguous and "`" not in masked
         if "%%" in masked:
             findings.append(Finding(path, body_line + i, "obsidian-comment",
                                     "Obsidian %% comments are not allowed here; they hide"
@@ -2584,42 +2630,68 @@ def _link_tail_end(line: str, i: int) -> int | None:
     return j + 1 if j < n and line[j] == ")" else None
 
 
-def _neutralize_link_tails(line: str) -> str:
-    """Backticks inside a link destination or title ('](' up to its closing ')') never
-    open a code span, so they are replaced. Where that ')' cannot be found (unbalanced
-    or unclosed), every backtick from the '](' to the end of the line is replaced:
-    that only ever masks less."""
-    out, pos = [], 0
-    while True:
-        k = line.find("](", pos)
-        if k < 0:
-            break
-        end = _link_tail_end(line, k + 2)
-        stop = len(line) if end is None else end
-        out.append(line[pos:k] + line[k:stop].replace("`", "'"))
-        pos = stop
-        if end is None:
-            break
-    out.append(line[pos:])
-    return "".join(out)
+def _mask_spans(line: str) -> tuple[str, bool]:
+    """Code spans blanked, read left to right as CommonMark reads them: whichever comes
+    first wins. A backtick run (not escaped) opens a span that closes at the next run of
+    exactly its length; a '](' after an unescaped '[' on this line starts a link
+    destination and title (_link_tail_end), whose backticks open nothing. Returns
+    (masked, ambiguous). ambiguous is True when a '](' has no '[' before it on this line
+    (the link text may have started on an earlier line) or its destination or title does
+    not close on this line (it may go on in the next one): the rest of the line from
+    that '](' is then left as it is, unmasked, so nothing in it can be hidden."""
+    if "`" not in line and "](" not in line:
+        return line, False
+    runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(line)]
+    starts = [start for start, _ in runs]
+    by_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(index)
+    chars, openers, i, n = list(line), 0, 0, len(line)
+    while i < n:
+        c = line[i]
+        if c == "\\":
+            i += 2  # an escaped character is literal (an escaped backtick opens nothing)
+        elif c == "`":
+            run = bisect.bisect_right(starts, i) - 1
+            end = runs[run][1]
+            same = by_length.get(end - i, [])
+            k = bisect.bisect_right(same, run)
+            if k < len(same):
+                close = runs[same[k]][1]
+                chars[i:close] = " " * (close - i)
+                i = close
+            else:
+                i = end  # no closing run: literal backticks
+        elif c == "[":
+            openers += 1
+            i += 1
+        elif c == "]" and line.startswith("](", i):
+            tail = _link_tail_end(line, i + 2) if openers else None
+            if tail is None:
+                return "".join(chars[:i]) + line[i:], True
+            openers -= 1
+            i = tail
+        else:
+            if c == "]" and openers:
+                openers -= 1
+            i += 1
+    return "".join(chars), False
 
 
-def _mask_markup_line(line: str) -> str:
-    """_mask_inline_code for the hidden-markup checks, failing closed where a backtick
-    may not open a code span for a renderer: backticks inside a link destination or
-    title never open one (see _neutralize_link_tails), and on a line with '|' (a table
-    row, where GFM splits cells before reading code spans) each cell is masked on its
-    own. Both only ever mask less, never more."""
-    if "](" in line:
-        line = _neutralize_link_tails(line)
+def _mask_markup_line(line: str) -> tuple[str, bool]:
+    """_mask_spans for the hidden-markup checks; on a line with '|' (a table row, where
+    GFM splits cells before reading code spans) each cell is masked on its own. Returns
+    (masked, ambiguous) as _mask_spans does."""
     if "|" not in line:
-        return _mask_inline_code(line)
-    out, start = [], 0
-    for m in _CELL_PIPE_RE.finditer(line):
-        out.append(_mask_inline_code(line[start:m.start()]) + "|")
-        start = m.end()
-    out.append(_mask_inline_code(line[start:]))
-    return "".join(out)
+        return _mask_spans(line)
+    out, start, ambiguous = [], 0, False
+    for m in [*_CELL_PIPE_RE.finditer(line), None]:
+        cell, more = _mask_spans(line[start:m.start() if m else len(line)])
+        out.append(cell + ("|" if m else ""))
+        ambiguous = ambiguous or more
+        if m:
+            start = m.end()
+    return "".join(out), ambiguous
 
 
 def _code_lines(lines: list[str]) -> list[bool]:

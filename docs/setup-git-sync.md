@@ -55,35 +55,61 @@ The validator skips `.git/`, `.obsidian/` and `.trash/` at the vault root and ac
 ## Conflict rules
 
 - Intake notes never conflict: each name is new and unique.
-- Only the publisher machine commits canonical notes, `_index/`, the ledger, `intake/RECEIPTS.md` and proposals. If anything else ever changes one of those files, **the publisher machine's version wins**: on the other machine, abort the rebase (`git rebase --abort`), put the file back to the remote version with `git fetch` and `git restore --source=origin/main -- <path>` (use your branch name), and pull again.
+- Only the publisher machine commits canonical notes, `_index/`, the ledger, `intake/RECEIPTS.md` and proposals. If anything else ever changes one of those files on an agent machine, **the publisher machine's version wins**. A `git pull --rebase` then stops with a conflict; put the agent machine back to the remote's state and keep only its new intake notes (`main` is your branch name):
+
+  ```sh
+  # on the agent machine: the publisher's version wins; new intake notes are kept
+  cd "$HOME/my-brain"
+  git rebase --abort 2>/dev/null || true
+  mkdir -p "$HOME/brain-pending"
+  cp -p intake/*.md "$HOME/brain-pending/"
+  git fetch --quiet
+  git reset --hard --quiet origin/main
+  for f in "$HOME"/brain-pending/*.md; do
+    [ -e "intake/${f##*/}" ] || cp -p "$f" intake/
+  done
+  ```
+
+  `git reset --hard` drops every local commit and every local change on that machine, which is right there: an agent machine only ever adds intake notes, and the loop puts back the ones the remote does not have yet. The agent sync script below then commits and pushes them as usual. Delete `~/brain-pending` once they are pushed.
 - **Never force-push**, and never rewrite pushed history: the ledger is append-only, and a rewrite could drop receipts or bring back a proposal that was already applied. If your git host can protect the branch against force pushes, turn that on.
 - If a push is rejected because the remote moved on, `git pull --rebase` and push again.
 
 ## Automated sync for headless agents
 
-On an agent machine, run a small script from a scheduler: commit the new intake notes, rebase on the remote, push. A lock keeps two runs from overlapping (here a lock folder, which works on Linux and macOS alike; it lives outside the vault, and a run that was killed may leave it behind, so remove it by hand if no run is active). The script refuses to commit anything but new intake notes.
+On an agent machine, run a small script from a scheduler (a file you create, here `brain-sync-agent.sh`; `BRAIN` is your reviewed checkout of shared-brain): stage the new intake notes, check them, commit, rebase on the remote, push. A lock keeps two runs from overlapping (here a lock folder, which works on Linux and macOS alike; it lives outside the vault, and a run that was killed may leave it behind, so remove it by hand if no run is active). Before anything is committed, every staged change must be a new regular file directly in `intake/` named like an intake note, each must pass the validator with `--strict`, and the privacy lint must pass on exactly the staged files (`--staged`); otherwise the script stops and commits nothing. A refused note stays staged, so every later run refuses too until you fix or remove it.
 
 ```sh
 #!/bin/sh
 # brain-sync-agent.sh: share this machine's new intake notes, fetch everything else.
 set -eu
 VAULT="$HOME/my-brain"
+BRAIN="$HOME/shared-brain"                # your reviewed checkout of the tools
 LOCK="${TMPDIR:-/tmp}/brain-sync-agent.lock"
 mkdir "$LOCK" 2>/dev/null || exit 0      # a previous run is still going
 trap 'rmdir "$LOCK"' EXIT
 trap 'exit 1' INT TERM
+refuse() { echo "brain-sync: refusing: $1; nothing committed" >&2; exit 1; }
 cd "$VAULT"
 git add -- intake/
-if git diff --cached --name-status | grep -qv '^A[[:space:]]intake/[^/]*\.md$'; then
-  echo "brain-sync: refusing; something other than new intake notes is staged" >&2
-  exit 1
-fi
-if ! git diff --cached --quiet; then
+NOTE='intake/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}-[a-z0-9][a-z0-9-]*[.]md'
+STAGED=$(git diff --cached --raw --no-renames --no-abbrev)
+if [ -n "$STAGED" ]; then
+  # only additions (A) of regular files (mode 100644) named like intake notes
+  printf '%s\n' "$STAGED" | grep -qvE "^:000000 100644 0+ [0-9a-f]+ A[[:space:]]$NOTE\$" &&
+    refuse "something other than new intake notes is staged"
+  for f in $(git diff --cached --name-only); do
+    python3 "$BRAIN/tools/brain_validate.py" --strict "$f" >&2 ||
+      refuse "$f does not pass the validator"
+  done
+  python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --staged >&2 ||
+    refuse "the privacy lint found something in the staged notes"
   git commit --quiet -m "intake: new notes"
 fi
 git pull --rebase --quiet
 git push --quiet
 ```
+
+If you keep a local deny-list, add `--deny-file "$BRAIN/.brain-privacy-deny.local"` to the lint line.
 
 Run it every few minutes, for example with cron:
 
@@ -91,7 +117,7 @@ Run it every few minutes, for example with cron:
 */10 * * * * /path/to/brain-sync-agent.sh >/dev/null 2>&1
 ```
 
-Or with a systemd user timer (`~/.config/systemd/user/brain-sync.service` and `brain-sync.timer`, then `systemctl --user enable --now brain-sync.timer`):
+Or with a systemd user timer (two files you create, `~/.config/systemd/user/brain-sync.service` and `brain-sync.timer`, then `systemctl --user enable --now brain-sync.timer`):
 
 ```ini
 # brain-sync.service
@@ -114,31 +140,35 @@ Keep the commit message generic (as above): never put a host name, user name or 
 
 ## The publisher machine
 
-The publisher machine pulls, runs the curator and the publisher, checks, and pushes. A sketch for a scheduled job (the curator step is whatever you use to run an agent with [curator/CURATOR.md](../curator/CURATOR.md)):
+The publisher machine pulls, runs the curator and the publisher, checks, and pushes. A sketch for a scheduled job (a file you create; the curator step is whatever you use to run an agent with [curator/CURATOR.md](../curator/CURATOR.md)):
 
 ```sh
 #!/bin/sh
+# brain-sync-publisher.sh: publish, check everything that will be pushed, push.
 set -eu
 BRAIN="$HOME/shared-brain"                # your reviewed checkout of the tools
-cd "$HOME/my-brain"
+VAULT="$HOME/my-brain"
+cd "$VAULT"
 git pull --rebase --quiet
 # ... run the curator here ...
-status=0
-python3 "$BRAIN/tools/brain_publish.py" --vault "$HOME/my-brain" || status=$?
-[ "$status" -le 1 ] || exit "$status"     # 1: a proposal failed and was recorded; 2: stop
-python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$HOME/my-brain"
+python3 "$BRAIN/tools/brain_publish.py" --vault "$VAULT"   # exit 1 or 2: stop, push nothing
 git add -A
+python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --staged
+python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict
 git diff --cached --quiet || git commit --quiet -m "publish: notes, proposals and receipts"
 git push --quiet
 ```
 
-Before every push from any machine, two checks are worth running (the script above runs the first, and stops on a finding):
+The script stops (`set -e`) and pushes nothing when anything goes wrong:
 
-- `python3 path/to/shared-brain/tools/brain_lint_privacy.py --root ~/my-brain` scans every tracked file of the vault repository with the privacy patterns, canonical notes included (the validator itself does not privacy-scan canonical notes). Exit `1` means a finding: fix it before pushing.
-- `python3 path/to/shared-brain/tools/brain_validate.py ~/my-brain --strict` checks the whole vault. A proposal that was rejected as `invalid` keeps its findings until the curator or a human removes or fixes it, so read the findings rather than blocking every push on them.
+- `brain_publish.py` exits `1` (a proposal failed: `stale_hash`, `invalid`, `audit_failed` or `apply_failed`) or `2` (a run-level problem, such as a rollback that could not undo everything). Read its output and fix the cause by hand before the next run; a proposal rejected for a privacy finding still holds the private text, so remove or fix that file before anything is pushed.
+- The privacy lint runs after `git add -A`, on exactly the staged files (`--staged`), so every new or changed file that would be committed is scanned, canonical notes and new proposals included (the validator itself does not privacy-scan canonical notes). Exit `1` means a finding.
+- The validator checks the whole vault with `--strict`; a rejected proposal that still has findings stops the push until a human removes or fixes it.
+
+The staged changes stay staged after a stop; the next run picks them up again once the problem is fixed.
 
 Approvals happen on the publisher machine too (`--proposal <file> --approve <proposal_id> --approved-by <slug>`, see [publisher.md](publisher.md)), followed by a commit and a push.
 
 ## Backup and recovery
 
-The remote and every clone hold the full history, so a bad change can be undone with a new commit that reverts it (never by rewriting history). Keep an occasional archive of the remote as well, in case the host or the account is lost. When you restore, restore the whole vault at one commit: the ledger, the notes and the proposal `status:` lines belong together. Then run the validator and `tools/brain_publish.py --vault ~/my-brain --dry-run` before you push again.
+The remote and every clone hold the full history, so a bad change can be undone with a new commit that reverts it (never by rewriting history). Keep an occasional archive of the remote as well, in case the host or the account is lost. When you restore, restore the whole vault at one commit: the ledger, the notes and the proposal `status:` lines belong together. Then run `python3 path/to/shared-brain/tools/brain_validate.py ~/my-brain --strict` and `python3 path/to/shared-brain/tools/brain_publish.py --vault ~/my-brain --dry-run` before you push again.

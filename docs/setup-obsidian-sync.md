@@ -7,7 +7,7 @@ Obsidian Sync is a paid service from the makers of Obsidian. shared-brain does n
 ## What you need
 
 - An Obsidian account with an active Obsidian Sync subscription, and one remote vault for shared-brain.
-- On every machine that holds a copy of the vault, a sync client connected to that remote vault. On a desktop that is the Obsidian app with the remote vault connected in its Sync settings. On a headless agent machine (a server or a container with no screen), use whatever headless or command-line sync option Obsidian offers at the time you set it up, or run the desktop app on that machine; if neither is possible there, use [git](setup-git-sync.md) for that machine instead and keep the two paths apart (one vault folder per sync method).
+- On every machine that holds a copy of the vault, a sync client connected to that remote vault. On a desktop that is the Obsidian app with the remote vault connected in its Sync settings. On a headless agent machine (a server or a container with no screen), use whatever headless or command-line sync option Obsidian offers at the time you set it up, or run the desktop app on that machine. If neither is possible on one of your machines, use one sync method for the whole vault instead, [git](setup-git-sync.md) on every machine: two sync methods have no way to exchange changes with each other.
 - Python 3.10+ and a checkout of this repo on every machine that runs a tool (`brain_new_intake.py` on agent machines, `brain_publish.py` and the validator on the publisher machine).
 
 ## Roles: one publisher, many create-only writers
@@ -34,14 +34,14 @@ Agents on synced machines only ever create new files in `intake/`, through `tool
    ```
 
 2. Open `~/my-brain` in Obsidian and connect it to a new remote vault in the Sync settings. If Sync offers end-to-end encryption with your own password, use it: intake notes can hold work context.
-3. In the Sync settings, check which file types and folders are synced, on every device. The vault needs more than Markdown: `_meta/publisher-config.json` and `_meta/publish-ledger.jsonl` are not `.md` files. If your settings leave out other file types, the config and the ledger will not travel (they only matter on the publisher machine, but a backup copy elsewhere helps).
+3. In the Sync settings, check which file types and folders are synced, on every device. The vault needs more than Markdown: `_meta/publisher-config.json` and `_meta/publish-ledger.jsonl` are not `.md` files. The config must reach every machine: without it the validator reports `config-missing` (and every operation as not writable), so an agent machine's copy fails `--strict`. The ledger is only read on the publisher machine, but a copy elsewhere is a useful backup. If your settings leave out other file types, turn them on.
 4. On each agent machine, connect a sync client to the same remote vault, into a local folder such as `~/my-brain`, and wait until the first sync has finished. Then validate that copy, so you know the agent sees a complete vault.
 5. Point the agents at the vault ([agent-hosts.md](agent-hosts.md)) and schedule the curator and the publisher on the publisher machine.
 
 ## What to keep out of sync
 
 - `.obsidian/workspace*` and similar per-device layout files. Obsidian Sync has its own settings for which parts of the configuration folder sync; per-device layout is best left local. The validator skips `.obsidian/` at the vault root.
-- Temporary files: `intake/.tmp-*` (the intake writer's staging file) and `.tmp-publish-*` (the publisher's, in any folder). They exist only for a moment, and the tools never read them from another machine. If your client syncs hidden files, exclude them; a leftover one is reported by the validator (`intake-layout` in `intake/`).
+- Temporary files: `intake/.tmp-*` (the intake writer's staging file) and `.tmp-publish-*` (the publisher's, in any folder). They exist only for a moment, and the tools never read them from another machine. If your client syncs hidden files, exclude them. A leftover one in `intake/` is reported by the validator (`intake-layout`); a leftover `.tmp-publish-*` elsewhere (after a publisher run was killed) is not, so look for them after a crash and delete them while no publisher run is active.
 - The privacy deny-list `.brain-privacy-deny.local`. It belongs at the root of your shared-brain checkout, never in the vault, and never in any sync.
 - Lock files: there are none to exclude. Both tools lock with `flock` on a folder, which creates no file.
 
@@ -60,7 +60,7 @@ With one publisher and create-only agents, Sync has nothing to merge. A conflict
 - **The publisher machine's version wins** for everything it owns (canonical notes, `_index/`, `_meta/`, `intake/RECEIPTS.md`, proposals). Restore that version from Sync's version history if another one won, and delete any conflict copy.
 - **Run the validator** on the publisher machine after any conflict: `python3 path/to/shared-brain/tools/brain_validate.py ~/my-brain --strict`. A conflict copy in `intake/` breaks the file-name rule (`intake-filename`), one in `intake/proposals/` breaks the proposal file-name rule (`proposal-filename`), and a merged ledger that is no longer valid JSON Lines stops the publisher (`ledger-invalid`) before it writes anything.
 - **A conflict copy of a canonical note is not flagged**: it looks like one more note, and the next index regeneration lists it. Look for it in the folder (Sync's conflict files have a recognizable name) and delete it.
-- A changed proposal is never applied by mistake: an approval covers the exact bytes that were held, and a proposal edited after its hold must be held again.
+- A changed proposal is never applied by mistake: an approval covers the exact bytes that were held, and a held proposal that is changed instead of approved (its status set back to `pending`, say) is held again (`hold-after-hold`), even when it would otherwise be applied.
 
 ## Backup and recovery
 
@@ -70,6 +70,7 @@ Sync is not a backup on its own: a deletion or a bad edit syncs too.
 - **Snapshots.** On the publisher machine, archive the whole vault regularly, for example from a daily scheduled job, and keep a few:
 
   ```sh
+  mkdir -p ~/brain-backups
   tar -czf ~/brain-backups/my-brain-$(date +%Y-%m-%d).tar.gz \
       --exclude='.obsidian/workspace*' -C ~ my-brain
   ```

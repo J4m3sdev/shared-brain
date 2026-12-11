@@ -11,7 +11,9 @@ verification_state: verified_direct
 
 # Example - Acme website
 
-Synthetic example note. Delete it once you add real projects.
+Synthetic example note. Once you add real projects, delete it and remove the links to it
+from `Current State.md` and `_index/projects.md` (the validator reports any link left
+behind as `broken-link`).
 
 ## Purpose and scope
 

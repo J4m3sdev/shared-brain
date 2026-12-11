@@ -30,7 +30,7 @@ source_events:
 {"operations": [
   {"op": "replace_once",
    "path": "projects/example-acme-website.md",
-   "expected_sha256": "8e1cd78848aefd0690df46f2f13c6e8ad080a7659c5603790e2138c78e3c39e8",
+   "expected_sha256": "2b41e3ffa6f006e4b25e5aea82e69fc3539ef35cf4957efb335b99af71d90c1e",
    "old_text": "Sam confirms the contact form fix on staging, then the launch date is set.",
    "new_text": "Sam confirms the contact form fix on staging by 2026-01-23 (reported, not yet confirmed), then the launch date is set."}
 ]}

@@ -29,7 +29,7 @@ source_events:
 {"operations": [
   {"op": "append_under_heading",
    "path": "projects/example-acme-website.md",
-   "expected_sha256": "8e1cd78848aefd0690df46f2f13c6e8ad080a7659c5603790e2138c78e3c39e8",
+   "expected_sha256": "2b41e3ffa6f006e4b25e5aea82e69fc3539ef35cf4957efb335b99af71d90c1e",
    "heading": "## Completed and verified",
    "text": "- 2026-01-15: Contact form fix merged and deployed to staging. (verified_direct, merged change)\n- 2026-01-16: Nightly link check on staging found no broken links. (verified_direct, job report)"}
 ]}

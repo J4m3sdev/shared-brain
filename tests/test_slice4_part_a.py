@@ -369,7 +369,10 @@ class R7StagingTests(S4Vault):
         self.assertEqual(self.read(PROJECT), original)
         self.assertEqual(self.status_of(rel), "status: rejected")
 
-    def test_r7_tmp_swapped_at_the_rename_gets_the_original_back(self):
+    def test_r7_tmp_swapped_at_the_rename_keeps_the_original(self):
+        # Fix round (Codex 1): what a swapped rename brought in is no longer overwritten
+        # (it cannot be told apart from a later replacement); it is left alone, reported
+        # as rollback-conflict, and the original bytes are kept in _meta/ (rollback-saved).
         rel = self.proposal("acme-one", [APPEND])
         original = self.read(PROJECT)
         real = os.rename
@@ -383,11 +386,13 @@ class R7StagingTests(S4Vault):
 
         with mock.patch.object(bp.os, "rename", swap_then_rename):
             code, data = self.run_json()
-        self.assertEqual(code, 1)
-        self.assertEqual(data["results"][0]["findings"],
-                         [{"rule": "staging-changed", "op": None}])
-        self.assertEqual(self.read(PROJECT), original)
-        self.assertEqual(self.status_of(rel), "status: rejected")
+        self.assertEqual(code, 2)
+        found = [(f["path"], f["rule"]) for f in data["findings"]]
+        self.assertEqual(found[0], (PROJECT, "rollback-conflict"))
+        self.assertEqual(found[1][1], "rollback-saved")
+        self.assertEqual(self.read(found[1][0]), original)
+        self.assertEqual(self.read(PROJECT), b"foreign\n")
+        self.assertEqual(self.status_of(rel), "status: pending")
 
     def test_gemini_create_taken_at_the_link_is_stale_not_a_conflict(self):
         self.proposal("acme-launch", [CREATE])

@@ -326,6 +326,7 @@ class RollbackTests(FixVault):
 
     def test_concurrent_edit_is_kept_and_reported_on_rollback(self):
         rel = self.proposal("acme-launch", [CREATE, APPEND])
+        original = self.read(PROJECT)
         real = bp.Publisher.audit
         calls = []
 
@@ -341,8 +342,12 @@ class RollbackTests(FixVault):
         with mock.patch.object(bp.Publisher, "audit", audit):
             code, data = self.run_json()
         self.assertEqual(code, 2)
-        self.assertEqual([(f["path"], f["rule"]) for f in data["findings"]],
-                         [(PROJECT, "rollback-conflict")])
+        # Slice 4 fix round: the original bytes the rollback could not put back are kept
+        # in a new _meta/rollback-<random>.orig file (rollback-saved).
+        found = [(f["path"], f["rule"]) for f in data["findings"]]
+        self.assertEqual(found[0], (PROJECT, "rollback-conflict"))
+        self.assertEqual([rule for _, rule in found[1:]], ["rollback-saved"])
+        self.assertEqual(self.read(found[1][0]), original)
         self.assertIn(b"Edited by Sam meanwhile.", self.read(PROJECT))
         self.assertFalse(os.path.exists(self.path("projects/acme-launch.md")))
         self.assertEqual(self.status_of(rel), "status: pending")
@@ -786,8 +791,10 @@ class P2Tests(FixVault):
         self.proposal(pid, [APPEND])
         self.assertEqual(self.publish()[0], 0)
         self.assertEqual(self.ledger()[0]["proposal_id"], pid)
+        applied = self.read(f"intake/proposals/2026-01-16-{pid}.md")  # kept: the record's file
         rel = self.proposal(pid, [dict(APPEND, text="- again")], events=(EID2,))
         os.rename(self.path(rel), self.path(rel.replace("2026-01-16", "2026-01-17")))
+        self.write(rel, applied.decode())
         code, data = self.run_json()
         self.assertEqual(data["results"][0]["findings"],
                          [{"rule": "proposal-applied", "op": None}])
