@@ -9,9 +9,11 @@ privacy pattern table that other tools can import.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
-from dataclasses import asdict, dataclass
+import sys
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -35,7 +37,8 @@ class Finding:
         return (self.path, self.line, self.rule, self.message, self.severity)
 
     def format(self) -> str:
-        return f"{self.path}:{self.line}: [{self.rule}] {self.message}"
+        prefix = "warning: " if self.severity == "warning" else ""
+        return f"{self.path}:{self.line}: [{self.rule}] {prefix}{self.message}"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -818,3 +821,203 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     if "Operations" in sections:
         findings += _check_operations(path, *sections["Operations"], schema, config)
     return findings
+
+
+# --------------------------------------------------------------------------
+# Vault checks
+# --------------------------------------------------------------------------
+
+CANONICAL_FOLDERS = ("projects", "people", "meetings", "decisions", "research",
+                     "playbooks", "daily-notes", "content-ideas")
+NOTE_REQUIRED = ("title", "date", "type", "category")
+CONFIG_PATH = "_meta/publisher-config.json"
+_SKIP_DIRS = {".git", ".obsidian", ".trash"}
+_INTAKE_SPECIAL = {"README.md", "RECEIPTS.md"}
+_WIKI_LINK_RE = re.compile(r"!?\[\[([^\[\]\n]+?)\]\]")
+_INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
+
+
+def _vault_files(root: Path) -> list[str]:
+    out = []
+    for p in root.rglob("*"):
+        rel = p.relative_to(root)
+        if p.is_file() and not any(part in _SKIP_DIRS for part in rel.parts):
+            out.append(rel.as_posix())
+    return sorted(out)
+
+
+def is_examples_root(root) -> bool:
+    """True for a folder holding only intake/ (with intake/proposals/), like an examples set."""
+    root = Path(root)
+    if not (root / "intake" / "proposals").is_dir():
+        return False
+    return not [p for p in root.iterdir() if p.is_dir() and p.name != "intake" and p.name not in _SKIP_DIRS]
+
+
+def load_config(root) -> tuple[dict | None, list[Finding]]:
+    path = Path(root) / CONFIG_PATH
+    if not path.is_file():
+        return None, []
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        return None, [Finding(CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})")]
+    if not isinstance(config, dict):
+        return None, [Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")]
+    return config, []
+
+
+def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
+    """Every [[target]], [[target|text]] or [[target#heading]] must name a vault file
+    (vault-relative, with or without .md). Fenced blocks and inline code are skipped."""
+    findings, fence = [], None
+    for ln, line in enumerate(_normalize(text).split("\n"), 1):
+        if fence is not None:
+            if _is_closing_fence(line, fence):
+                fence = None
+            continue
+        m = _FENCE_RE.match(line)
+        if m:
+            fence = m.group(1)
+            continue
+        line = _INLINE_CODE_RE.sub(lambda c: " " * len(c.group(0)), line)
+        for link in _WIKI_LINK_RE.finditer(line):
+            target = link.group(1).split("|", 1)[0].split("#", 1)[0].strip().rstrip("\\").strip()
+            if target and target not in files and target + ".md" not in files:
+                findings.append(Finding(rel, ln, "broken-link", f"[[{link.group(1)}]] does not resolve to a vault file"))
+    return findings
+
+
+def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[Finding]:
+    findings = []
+    for key in NOTE_REQUIRED:
+        value = data.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            findings.append(Finding(rel, 1, "note-frontmatter", f"missing required field '{key}'"))
+    if data.get("date") is not None and not _is_calendar_date(data["date"]):
+        findings.append(Finding(rel, key_lines.get("date", 1), "note-date", "date must be a real YYYY-MM-DD date"))
+    if data.get("category") is not None and data["category"] != folder:
+        findings.append(Finding(rel, key_lines.get("category", 1), "note-category",
+                                f"category {data['category']!r} must match folder {folder!r}"))
+    return findings
+
+
+def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None,
+                      schemas: dict, examples: bool) -> list[Finding]:
+    parts = rel.split("/")
+    if not rel.endswith(".md") or (examples and parts[0] != "intake"):
+        return []
+    try:
+        text = (root / rel).read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return [Finding(rel, 1, "encoding", "file is not valid UTF-8")]
+
+    if parts[0] == "intake":
+        if len(parts) == 2:
+            return [] if parts[1] in _INTAKE_SPECIAL else validate_intake_file(rel, text, schemas["intake"])
+        if len(parts) == 3 and parts[1] == "proposals":
+            return [] if parts[2] == "README.md" else validate_proposal_file(rel, text, schemas["proposal"], config, root)
+        return [Finding(rel, 1, "intake-layout", "intake/ may only hold intake notes and proposals/", "warning")]
+
+    findings: list[Finding] = []
+    data, parse_failed = None, False
+    try:
+        data, _, _ = parse_frontmatter(text)
+    except FrontmatterError as e:
+        findings.append(Finding(rel, e.line, "frontmatter", e.msg))
+        parse_failed = True
+    lines = _normalize(text).split("\n")
+
+    if parts[0] == "templates":
+        if not parse_failed and (data is None or data.get("type") in (None, "")):
+            findings.append(Finding(rel, 1, "template-frontmatter", "templates need frontmatter with a 'type' field"))
+        return findings  # placeholders and links are allowed in templates
+
+    if parts[0] in CANONICAL_FOLDERS and len(parts) >= 2 and not parse_failed:
+        if data is None:
+            findings.append(Finding(rel, 1, "note-frontmatter",
+                                    f"missing frontmatter ({', '.join(NOTE_REQUIRED)} are required)"))
+        else:
+            findings += _note_findings(rel, data, _key_lines(lines), parts[0])
+    if parts[0] == "_index" and len(parts) == 2 and not parse_failed and (data or {}).get("type") != "index":
+        findings.append(Finding(rel, 1, "index-type", "index notes need 'type: index'"))
+    return findings + _link_findings(rel, text, files)
+
+
+def validate_vault(root) -> list[Finding]:
+    """Validate a vault (or an examples root holding only intake/). Paths are vault-relative."""
+    root = Path(root)
+    config, findings = load_config(root)
+    schemas = {"intake": load_schema("intake"), "proposal": load_schema("proposal")}
+    files = _vault_files(root)
+    file_set, examples = set(files), is_examples_root(root)
+    for rel in files:
+        findings += _check_vault_file(root, rel, file_set, config, schemas, examples)
+    return sort_findings(findings)
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+class UsageError(Exception):
+    pass
+
+
+def validate_single_file(path) -> list[Finding]:
+    """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/)."""
+    path = Path(path)
+    parent = path.resolve().parent
+    text = path.read_text(encoding="utf-8")
+    if parent.name == "proposals":
+        root = parent.parent.parent if parent.parent.name == "intake" else None
+        config, findings = load_config(root) if root else (None, [])
+        return findings + validate_proposal_file(str(path), text, load_schema("proposal"), config, root)
+    if parent.name == "intake" and path.name not in _INTAKE_SPECIAL:
+        return validate_intake_file(str(path), text, load_schema("intake"))
+    raise UsageError(f"{path}: only intake notes and proposals can be validated alone; pass the vault folder instead")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="brain_validate.py",
+                                     description="Validate a shared-brain vault, examples folder, intake note or proposal.")
+    parser.add_argument("path", help="vault root, examples root, or a single intake/proposal file")
+    parser.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code or 0)
+
+    target = Path(args.path)
+    try:
+        if target.is_dir():
+            findings = [replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)]
+        elif target.is_file():
+            findings = validate_single_file(target)
+        else:
+            raise UsageError(f"no such file or directory: {args.path}")
+    except UsageError as e:
+        print(f"brain_validate: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001 - report, never traceback
+        print(f"brain_validate: internal error: {e!r}", file=sys.stderr)
+        return 2
+
+    if args.strict:
+        findings = [replace(f, severity="error") for f in findings]
+    findings = sort_findings(findings)
+    errors = sum(1 for f in findings if f.severity == "error")
+    warnings = len(findings) - errors
+    if args.format == "json":
+        print(json.dumps({"ok": errors == 0, "errors": errors, "warnings": warnings,
+                          "findings": [f.to_dict() for f in findings]}, indent=2, sort_keys=True))
+    else:
+        for f in findings:
+            print(f.format())
+        print(f"{errors} error(s), {warnings} warning(s)", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
