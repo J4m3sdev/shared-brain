@@ -93,10 +93,10 @@ event_id: 7d3e2f10-4b5a-4c6d-8e9f-0a1b2c3d4e5f
 
 ## Privacy
 
-Never write into the vault: secrets, passwords, tokens or keys; IP addresses (LAN or public),
-except the documentation ranges from RFC 5737 in examples; hostnames; MAC addresses; email
-addresses; home folder paths that name an account; or personal data beyond what the human
-approved. Describe things instead of addressing them.
+Never write into the vault: secrets, passwords, tokens or keys; any IP address (LAN, public
+or documentation range, with no exception); hostnames; MAC addresses; email addresses; home
+folder paths that name an account; or personal data beyond what the human approved. Describe
+the machine by role, never by address ("the staging web server", not its IP or hostname).
 
 ## After writing
 

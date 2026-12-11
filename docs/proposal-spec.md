@@ -47,7 +47,7 @@ A Markdown table with exactly these columns, in this order, and at least one row
 
 The section holds exactly one table. Table rows start with `|` after at most 3 spaces; every other line of the section outside fenced code that contains a `|` (a row indented 4+ spaces, a row after a list or quote marker, a second table, or prose with a pipe) is a `claims-table` error. A table inside a fenced block is code and does not count, so the table is then missing.
 
-`verification` is `reported_claim`, `verified_direct` or `contradiction`. The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
+`verification` is `reported_claim`, `verified_direct` or `contradiction` (the same list is `$defs.verification_level` in `schemas/proposal.schema.json`; nothing references it, because the table is Markdown, not frontmatter). The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
 
 ### `## Review Holds` (required when `mode: review_hold`)
 

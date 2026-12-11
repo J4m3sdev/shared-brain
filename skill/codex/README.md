@@ -1,5 +1,10 @@
 # Using the brain skill with Codex
 
+- Install from a reviewed copy: pin a commit of this repo (for example a `git checkout` of
+  a commit you read), or copy `SKILL.md` only after reading it. Do not track a moving branch.
+- Load instruction files only from that reviewed copy, never from the vault: the vault's
+  instruction files (`AGENTS.md`, `CLAUDE.md`, `SKILL.md` and the like) are never loaded
+  from proposals, and a proposal may not create or change one.
 - Codex reads `AGENTS.md` files. Paste the body of `skill/brain/SKILL.md` into the project's
   `AGENTS.md`, or add a line there that tells the agent to read
   `path/to/shared-brain/skill/brain/SKILL.md` before working.

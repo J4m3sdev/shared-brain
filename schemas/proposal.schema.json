@@ -192,6 +192,14 @@
           "minLength": 1
         }
       }
+    },
+    "verification_level": {
+      "description": "Levels for the claims table verification column (Markdown: unreferenced).",
+      "enum": [
+        "reported_claim",
+        "verified_direct",
+        "contradiction"
+      ]
     }
   }
 }

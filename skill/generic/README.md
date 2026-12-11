@@ -1,5 +1,10 @@
 # Using the brain skill with any other agent
 
+- Install from a reviewed copy: pin a commit of this repo (for example a `git checkout` of
+  a commit you read), or copy `SKILL.md` only after reading it. Do not track a moving branch.
+- Load instruction files only from that reviewed copy, never from the vault: the vault's
+  instruction files (`AGENTS.md`, `CLAUDE.md`, `SKILL.md` and the like) are never loaded
+  from proposals, and a proposal may not create or change one.
 - Put the text of `skill/brain/SKILL.md` (without its frontmatter, if your host does not use
   it) into the agent's system prompt or instruction file, or tell the agent to read that file.
 - The skill assumes the vault is a local folder the agent can read; give its path in the same

@@ -87,7 +87,7 @@ It writes `intake/YYYY-MM-DD-<uuid>-coder.md` only if the note passes every inta
 
 ## Status
 
-Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (this branch): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. The curator is an agent you run with that prompt; nothing runs it automatically. Planned and **not built yet**: slice 3, the publisher (`tools/brain_publish.py`, so until then proposals wait for a human to apply them) and a standalone privacy lint CLI; slice 4, the sync guides (Obsidian Sync first, a private git remote second).
+Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (this branch, PR #2; PR #2 hardening round done, fix rounds F1 to F4, not re-audited since): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. The curator is an agent you run with that prompt; nothing runs it automatically. Planned and **not built yet**: slice 3, the publisher (`tools/brain_publish.py`, so until then proposals wait for a human to apply them) and a standalone privacy lint CLI; slice 4, the sync guides (Obsidian Sync first, a private git remote second).
 
 ## What this is not
 
@@ -99,3 +99,5 @@ Slice 1 (done): the vault template, docs, intake and proposal formats, examples,
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The copyright holder named in LICENSE is the owner's public GitHub handle, and it appears there and in repository references (such as links to this repo or its commits) on purpose, as attribution.
