@@ -10,9 +10,11 @@ privacy pattern table that other tools can import.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass, replace
@@ -917,26 +919,103 @@ def _frontmatter_privacy_findings(path: str, data: dict, key_lines: dict, fm_end
     return findings
 
 
-def read_limited(path) -> bytes | None:
-    """Read at most MAX_FILE_BYTES + 1 bytes without following a symlink at the final
-    component. Returns None when the file is larger than MAX_FILE_BYTES."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as f:
-        data = f.read(MAX_FILE_BYTES + 1)
-    return None if len(data) > MAX_FILE_BYTES else data
+def _flag(name: str) -> int:
+    return getattr(os, name, 0)
 
 
-def _read_text(path, shown: str) -> tuple[str | None, list[Finding]]:
-    """(text, []) or (None, [finding]) for a file that is too large, unreadable or not
-    UTF-8."""
+_READ_FLAGS = os.O_RDONLY | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC") | _flag("O_NONBLOCK") | _flag(
+    "O_BINARY"
+)
+_DIR_FLAGS = os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC")
+# Where O_NOFOLLOW or dir_fd is missing (Windows), each component is lstat-checked
+# first and the file is opened by name; that leaves a small race the open cannot close.
+_DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def _open_nofollow(path, root=None) -> int:
+    """Open a regular file for reading without following any symlink.
+
+    With root, path is vault-relative and every component below root is opened with
+    O_NOFOLLOW through directory file descriptors, so a folder swapped for a symlink
+    after the walk is refused, not followed. Without root only the final component is
+    protected. Raises OSError, or _NotRegular for anything but a regular file."""
+    full = os.fspath(path) if root is None else os.path.join(root, *path.split("/"))
+    if not hasattr(os, "O_NOFOLLOW"):
+        if root is not None and _vault_path_state(root, path) != "file":
+            raise _NotRegular
+        if not stat.S_ISREG(os.lstat(full).st_mode):
+            raise _NotRegular
+        fd = os.open(full, _READ_FLAGS)
+    elif root is not None and _DIR_FD_WALK:
+        parts = path.split("/")
+        dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            fd = os.open(parts[-1], _READ_FLAGS, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        fd = os.open(full, _READ_FLAGS)
     try:
-        data = read_limited(path)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _NotRegular
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class _NotRegular(Exception):
+    pass
+
+
+def _read_nofollow(path, root=None) -> tuple[bytes | None, str | None]:
+    """(data, None), or (None, problem) with problem one of 'symlink', 'not-regular',
+    'too-large' or the OSError class name. Reads at most MAX_FILE_BYTES + 1 bytes."""
+    try:
+        fd = _open_nofollow(path, root)
+    except _NotRegular:
+        return None, "not-regular"
+    except (OSError, ValueError) as e:
+        if isinstance(e, OSError) and e.errno in (errno.ELOOP, errno.EMLINK):
+            return None, "symlink"
+        if root is not None and _vault_path_state(root, path) == "symlink":
+            return None, "symlink"
+        return None, type(e).__name__
+    try:
+        chunks, total = [], 0
+        while total <= MAX_FILE_BYTES:
+            chunk = os.read(fd, min(1 << 16, MAX_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
     except OSError as e:
-        return None, [Finding(shown, 1, "file-error",
-                              f"file could not be read ({type(e).__name__})")]
-    if data is None:
+        return None, type(e).__name__
+    finally:
+        os.close(fd)
+    if total > MAX_FILE_BYTES:
+        return None, "too-large"
+    return b"".join(chunks), None
+
+
+def _read_text_nofollow(path, shown: str, root=None) -> tuple[str | None, list[Finding]]:
+    """(text, []) or (None, [finding]): a symlink, a non-regular file, a file that cannot
+    be read, one larger than MAX_FILE_BYTES or one that is not UTF-8 is never checked."""
+    data, problem = _read_nofollow(path, root)
+    if problem == "symlink":
+        return None, [Finding(shown, 1, "symlink",
+                              "symlinks are not allowed in a vault; not followed")]
+    if problem == "not-regular":
+        return None, [Finding(shown, 1, "file-error", "not a regular file; not read")]
+    if problem == "too-large":
         return None, [Finding(shown, 1, "file-too-large",
                               f"file is larger than {MAX_FILE_BYTES} bytes; not checked")]
+    if problem is not None:
+        return None, [Finding(shown, 1, "file-error", f"file could not be read ({problem})")]
     try:
         return data.decode("utf-8"), []
     except UnicodeDecodeError:
@@ -1150,40 +1229,52 @@ def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
 
 
 def _vault_path_state(root, rel: str) -> str:
-    """'symlink', 'missing', 'file', 'dir', 'other' or 'error' for a vault-relative path,
-    checking each component without following symlinks.
+    """'symlink', 'missing', 'file', 'dir', 'other', 'blocked' or 'error' for a
+    vault-relative path, checking each component with lstat (never following a link).
 
-    'error' means the operating system refused the lookup (for example a name that
-    is too long, or one it cannot encode); it never raises."""
+    'blocked' means a component before the last exists but is not a folder; 'error'
+    means the operating system refused a lookup (permissions, a name that is too long
+    or cannot be encoded). Only a missing component (ENOENT) is 'missing'. Never raises."""
     if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
         return "error"
-    try:
-        current = Path(root)
-        for part in rel.split("/"):
-            current = current / part
-            if current.is_symlink():
-                return "symlink"
-            if not os.path.lexists(current):
-                return "missing"
-        if current.is_file():
-            return "file"
-        return "dir" if current.is_dir() else "other"
-    except (OSError, ValueError):
-        return "error"
+    parts = rel.split("/")
+    current = os.fspath(root)
+    mode = 0
+    for i, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return "missing"
+        except (OSError, ValueError):
+            return "error"
+        if stat.S_ISLNK(mode):
+            return "symlink"
+        if i < len(parts) - 1 and not stat.S_ISDIR(mode):
+            return "blocked"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "dir" if stat.S_ISDIR(mode) else "other"
 
 
-def _op_symlink_problem(vault_root, rel: str) -> str | None:
+def _op_fs_problem(vault_root, rel: str) -> tuple[str, str] | None:
+    """(rule, message) when an operation path cannot be used on this vault's file system.
+    A missing target is fine (create_file makes it)."""
     state = _vault_path_state(vault_root, rel)
     if state == "error":
-        return "could not be checked safely on this file system"
+        return "op-symlink", "could not be checked safely on this file system"
     if state == "symlink":
-        return "passes through a symlink"
+        return "op-symlink", "passes through a symlink"
+    if state == "blocked":
+        return "op-path", "has a parent component that exists but is not a folder"
+    if state in ("dir", "other"):
+        return "op-target-not-file", "exists but is not a regular file"
     try:
         target = (Path(vault_root) / rel).resolve()
         inside = target.is_relative_to(Path(vault_root).resolve())
     except (OSError, RuntimeError, ValueError):
         inside = False
-    return None if inside else "resolves outside the vault"
+    return None if inside else ("op-symlink", "resolves outside the vault")
 
 
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
@@ -1302,9 +1393,9 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             continue
         problems = _op_path_problems(op["path"], config)
         if vault_root is not None and not any(rule == "op-path" for rule, _ in problems):
-            msg = _op_symlink_problem(vault_root, op["path"].replace("\\", "/"))
-            if msg:
-                problems.append(("op-symlink", msg))
+            problem = _op_fs_problem(vault_root, op["path"].replace("\\", "/"))
+            if problem:
+                problems.append(problem)
         for rule, msg in problems:
             findings.append(Finding(
                 path, open_line, rule, f"operations[{i}].path {msg}"
@@ -1441,48 +1532,88 @@ CANONICAL_FOLDERS = ("projects", "people", "meetings", "decisions", "research",
                      "playbooks", "daily-notes", "content-ideas")
 NOTE_REQUIRED = ("title", "date", "type", "category")
 CONFIG_PATH = "_meta/publisher-config.json"
-_SKIP_DIRS = {".git", ".obsidian", ".trash"}
+_SKIP_DIRS = {".git", ".obsidian", ".trash"}  # skipped at the vault root only
 _INTAKE_SPECIAL = {"README.md", "RECEIPTS.md"}
+# Administrative Markdown under intake/: privacy-scanned, never schema-checked.
+_INTAKE_ADMIN = {("README.md",), ("RECEIPTS.md",), ("proposals", "README.md")}
 _WIKI_LINK_RE = re.compile(r"!?\[\[([^\[\]\n]+?)\]\]")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
 
-def _walk_vault(root: Path) -> tuple[list[str], list[str]]:
-    """Return sorted vault-relative (files, symlinks). Symlinks are never followed,
-    so broken links and loops are harmless; skipped folders are not entered."""
-    files: list[str] = []
-    links: list[str] = []
-    stack = [(root, "")]
+class VaultWalk(NamedTuple):
+    files: list[str]  # regular and special files (never symlinks)
+    links: list[str]
+    dirs: list[str]
+    findings: list[Finding]  # unreadable folders and case conflicts
+
+
+def _is_intake(part: str) -> bool:
+    return part.casefold() == "intake"
+
+
+def _case_conflicts(prefix: str, names: list[str]) -> list[Finding]:
+    findings = []
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(name.casefold(), []).append(name)
+    for group in groups.values():
+        if len(group) > 1:
+            findings += [Finding(prefix + name, 1, "case-conflict",
+                                 "another entry in this folder differs only by case")
+                         for name in sorted(group)]
+    if not prefix:
+        findings += [Finding(name, 1, "case-conflict", "the inbox folder must be spelled 'intake'")
+                     for name in names if _is_intake(name) and name != "intake"]
+    return findings
+
+
+def _walk_vault(root) -> VaultWalk:
+    """Walk the vault without following symlinks (so broken links and loops are
+    harmless). .git, .obsidian and .trash are skipped at the root only. A folder that
+    cannot be listed is an 'unreadable' error, and its readable siblings are still
+    walked. Never raises."""
+    walk = VaultWalk([], [], [], [])
+    stack = [(os.fspath(root), "")]
     while stack:
         folder, prefix = stack.pop()
         try:
-            entries = list(os.scandir(folder))
-        except OSError:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except (OSError, ValueError):
+            walk.findings.append(Finding(prefix.rstrip("/") or ".", 1, "unreadable",
+                                         "folder could not be read; nothing below it was checked"))
             continue
+        walk.findings.extend(_case_conflicts(prefix, [e.name for e in entries]))
         for entry in entries:
             rel = prefix + entry.name
-            if entry.is_symlink():
-                links.append(rel)
-            elif entry.is_dir(follow_symlinks=False):
-                if entry.name not in _SKIP_DIRS:
-                    stack.append((Path(entry.path), rel + "/"))
-            elif entry.is_file(follow_symlinks=False):
-                files.append(rel)
-    return sorted(files), sorted(links)
+            try:
+                if entry.is_symlink():
+                    walk.links.append(rel)
+                elif entry.is_dir(follow_symlinks=False):
+                    if not (not prefix and entry.name in _SKIP_DIRS):
+                        walk.dirs.append(rel)
+                        stack.append((entry.path, rel + "/"))
+                else:
+                    walk.files.append(rel)
+            except OSError:
+                walk.findings.append(Finding(rel, 1, "unreadable",
+                                             "entry could not be inspected; not checked"))
+    walk.files.sort()
+    walk.links.sort()
+    walk.dirs.sort()
+    return walk
 
 
 def is_examples_root(root) -> bool:
     """True for a folder holding only intake/ (with intake/proposals/), like an examples set."""
-    if _vault_path_state(root, "intake/proposals") != "dir":
-        return False
     try:
-        entries = list(os.scandir(root))
+        with os.scandir(root) as it:
+            dirs = [e.name for e in it
+                    if e.is_dir(follow_symlinks=False) and e.name not in _SKIP_DIRS]
     except OSError:
         return False
-    return not [
-        e for e in entries
-        if e.is_dir(follow_symlinks=False) and e.name != "intake" and e.name not in _SKIP_DIRS
-    ]
+    return (len(dirs) == 1 and _is_intake(dirs[0])
+            and _vault_path_state(root, dirs[0] + "/proposals") == "dir")
 
 
 def _fail_closed() -> dict:
@@ -1513,6 +1644,12 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
     state = _vault_path_state(root, CONFIG_PATH)
     if state == "missing":
         return None, []
+    if state in ("blocked", "error"):
+        return _fail_closed(), [Finding(
+            CONFIG_PATH, 1, "config-json",
+            "config path is blocked (a folder on the way is not a folder) or could not be"
+            " checked",
+        )]
     if state == "symlink":
         link = _first_symlink(root, CONFIG_PATH) or CONFIG_PATH
         return _fail_closed(), [Finding(
@@ -1522,11 +1659,19 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         return _fail_closed(), [Finding(
             CONFIG_PATH, 1, "config-json", "config is not a readable regular file"
         )]
+    data, problem = _read_nofollow(CONFIG_PATH, os.fspath(root))
+    if problem == "symlink":
+        return _fail_closed(), [Finding(
+            CONFIG_PATH, 1, "symlink", "symlinks are not allowed in a vault; not followed"
+        )]
+    if problem == "too-large":
+        return _fail_closed(), [Finding(CONFIG_PATH, 1, "file-too-large",
+                                        f"config is larger than {MAX_FILE_BYTES} bytes")]
+    if problem is not None:
+        return _fail_closed(), [Finding(
+            CONFIG_PATH, 1, "config-json", "config is not a readable regular file"
+        )]
     try:
-        data = read_limited(Path(root) / CONFIG_PATH)
-        if data is None:
-            return _fail_closed(), [Finding(CONFIG_PATH, 1, "file-too-large",
-                                            f"config is larger than {MAX_FILE_BYTES} bytes")]
         text = data.decode("utf-8")
         long_lines = _long_line_findings(CONFIG_PATH, text)
         if long_lines:
@@ -1660,33 +1805,45 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
     return findings
 
 
+def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | None,
+                        schemas: dict) -> list[Finding]:
+    """Everything under intake/ is looked at: notes, proposals, admin Markdown,
+    placeholders, and misplaced files (which are checked as intake notes)."""
+    name = sub[-1]
+    if name != ".gitkeep" and not name.endswith(".md"):
+        return [Finding(rel, 1, "intake-layout",
+                        "intake/ only holds Markdown intake notes and proposals; not read",
+                        "warning")]
+    text, problems = _read_text_nofollow(rel, rel, os.fspath(root))
+    if text is None:
+        return problems
+    if name == ".gitkeep":
+        if not text:
+            return []
+        return ([Finding(rel, 1, "intake-layout", "a .gitkeep placeholder must be empty",
+                         "warning")]
+                + _long_line_findings(rel, text) + _privacy_findings(rel, text))
+    if tuple(sub) in _INTAKE_ADMIN:
+        return _long_line_findings(rel, text) + _privacy_findings(rel, text)
+    if len(sub) == 1:
+        return validate_intake_file(rel, text, schemas["intake"])
+    if len(sub) == 2 and sub[0] == "proposals":
+        return validate_proposal_file(rel, text, schemas["proposal"], config, root)
+    return [Finding(rel, 1, "intake-layout",
+                    "intake/ may only hold intake notes and proposals/; checked as an intake note",
+                    "warning")] + validate_intake_file(rel, text, schemas["intake"])
+
+
 def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None,
                       schemas: dict, examples: bool) -> list[Finding]:
     parts = rel.split("/")
-    if examples and parts[0] != "intake":
-        return []
-    if not rel.endswith(".md"):
-        if parts[0] == "intake" and parts[-1] != ".gitkeep":
-            return [Finding(rel, 1, "intake-layout",
-                            "intake/ only holds Markdown intake notes and proposals; not read",
-                            "warning")]
-        return []  # attachments elsewhere are ignored
-    text, problems = _read_text(root / rel, rel)
+    if _is_intake(parts[0]):
+        return _check_intake_entry(root, rel, parts[1:], config, schemas)
+    if examples or not rel.endswith(".md"):
+        return []  # attachments outside intake/ are ignored
+    text, problems = _read_text_nofollow(rel, rel, os.fspath(root))
     if text is None:
         return problems
-
-    if parts[0] == "intake":
-        if len(parts) == 2:
-            return [] if parts[1] in _INTAKE_SPECIAL else validate_intake_file(
-                rel, text, schemas["intake"]
-            )
-        if len(parts) == 3 and parts[1] == "proposals":
-            return [] if parts[2] == "README.md" else validate_proposal_file(
-                rel, text, schemas["proposal"], config, root
-            )
-        return [Finding(
-            rel, 1, "intake-layout", "intake/ may only hold intake notes and proposals/", "warning"
-        )]
 
     findings: list[Finding] = _long_line_findings(rel, text)
     data, parse_failed = None, False
@@ -1725,14 +1882,21 @@ def validate_vault(root) -> list[Finding]:
     root = Path(root)
     config, findings = load_config(root)
     schemas = {"intake": load_schema("intake"), "proposal": load_schema("proposal")}
-    files, links = _walk_vault(root)
-    findings = [f for f in findings if not (f.rule == "symlink" and f.path in links)]
-    for rel in links:
+    walk = _walk_vault(root)
+    findings = [f for f in findings if not (f.rule == "symlink" and f.path in walk.links)]
+    findings += walk.findings
+    for rel in walk.links:
         findings.append(
             Finding(rel, 1, "symlink", "symlinks are not allowed in a vault; not followed")
         )
-    file_set, examples = set(files), is_examples_root(root)
-    for rel in files:
+    for rel in walk.dirs:
+        parts = rel.split("/")
+        if _is_intake(parts[0]) and len(parts) > 1 and parts[-1].startswith("."):
+            findings.append(Finding(rel, 1, "intake-layout",
+                                    "dot-folders do not belong in intake/; their files are"
+                                    " checked as misplaced intake notes", "warning"))
+    file_set, examples = set(walk.files), is_examples_root(root)
+    for rel in walk.files:
         try:
             findings += _check_vault_file(root, rel, file_set, config, schemas, examples)
         except Exception as e:  # noqa: BLE001 - one bad file must not abort the run
@@ -1749,36 +1913,96 @@ class UsageError(Exception):
     pass
 
 
+def _logical_cwd() -> str:
+    """The working folder as the shell sees it: $PWD when it names the same folder as
+    ".", so a symlinked intake/ entered with cd is still seen as a symlink. Without
+    $PWD a symlinked working folder cannot be detected."""
+    pwd = os.environ.get("PWD")
+    if pwd and os.path.isabs(pwd):
+        try:
+            if os.path.samefile(pwd, "."):
+                return pwd
+        except (OSError, ValueError):
+            pass
+    return os.getcwd()
+
+
+def _components(path: str) -> list[str]:
+    """Every prefix of an absolute path, without normalizing it."""
+    drive, rest = os.path.splitdrive(path)
+    current = drive + (os.sep if rest.startswith(("/", os.sep)) else "")
+    out = []
+    for part in re.split(r"[/\\]" if os.sep == "\\" else "/", rest):
+        if part:
+            current = os.path.join(current, part)
+            out.append(current)
+    return out
+
+
+def _symlink_below(start: str, paths: list[str]) -> str | None:
+    """The first component of any of paths, at or below start, that is a symlink.
+    Components above start (such as /tmp on macOS) are not looked at."""
+    for path in paths:
+        for prefix in _components(path):
+            if os.path.basename(prefix) in (".", ".."):
+                continue
+            norm = os.path.normpath(prefix)
+            if norm != start and not norm.startswith(start.rstrip(os.sep) + os.sep):
+                continue
+            try:
+                if stat.S_ISLNK(os.lstat(prefix).st_mode):
+                    return norm
+            except (OSError, ValueError):
+                return None  # the read below reports it
+    return None
+
+
 def validate_single_file(path) -> list[Finding]:
-    """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/)."""
-    path = Path(path)
-    parent = path.absolute().parent  # never resolve: the file itself may be a symlink
-    is_proposal = parent.name == "proposals" and path.name != "README.md"
-    if is_proposal or (parent.name == "intake" and path.name not in _INTAKE_SPECIAL):
-        if path.is_symlink():
-            return [Finding(str(path), 1, "symlink", "file is a symlink; not followed")]
-        folders = [path.parent]
-        if is_proposal and parent.parent.name == "intake":
-            folders.append(path.parent.parent)
-        for folder in folders:
-            if os.path.islink(folder.absolute()):
-                return [Finding(str(folder), 1, "symlink", "folder is a symlink; not followed")]
-        text, problems = _read_text(path, str(path))
-        if text is None:
-            return problems
-        if not is_proposal:
-            return validate_intake_file(str(path), text, load_schema("intake"))
-        root = parent.parent.parent if parent.parent.name == "intake" else None
-        config, findings = load_config(root) if root else (None, [])
-        # Show the root as the user wrote it (like main() does for vaults) when possible.
-        shown_root = path.parent.parent.parent if len(path.parts) >= 4 else root
-        findings = [replace(f, path=(shown_root / f.path).as_posix()) for f in findings]
-        return findings + validate_proposal_file(
-            str(path), text, load_schema("proposal"), config, root
+    """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/).
+
+    The path is normalized lexically ('..' and '.' collapse, nothing is resolved), so
+    intake/proposals/../proposals/x.md is checked exactly like intake/proposals/x.md.
+    Every component from the vault root down is checked for symlinks, in the path as
+    given and as normalized; folders above the vault root are not."""
+    given = os.fspath(path)
+    cwd = _logical_cwd()
+    original = given if os.path.isabs(given) else os.path.join(cwd, given)
+    norm = os.path.normpath(original)
+    folder, name = os.path.split(norm)
+    is_proposal = os.path.basename(folder) == "proposals" and name != "README.md"
+    is_intake = _is_intake(os.path.basename(folder)) and name not in _INTAKE_SPECIAL
+    if not (is_proposal or is_intake):
+        raise UsageError(
+            f"{safe_text(given)}: only intake notes and proposals can be validated alone; "
+            "pass the vault folder instead"
         )
-    raise UsageError(
-        f"{safe_text(str(path))}: only intake notes and proposals can be validated alone; "
-        "pass the vault folder instead"
+    grand = os.path.dirname(folder)
+    if is_intake:
+        root = grand
+    else:
+        root = os.path.dirname(grand) if _is_intake(os.path.basename(grand)) else None
+    link = _symlink_below(root or folder, [original, norm])
+    if link:
+        shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
+        return [Finding(shown_link, 1, "symlink",
+                        "file or folder is a symlink; not followed")]
+    if root is not None:
+        rel = os.path.relpath(norm, root).replace(os.sep, "/")
+        text, problems = _read_text_nofollow(rel, given, root)
+    else:
+        text, problems = _read_text_nofollow(norm, given)
+    if text is None:
+        return problems
+    if is_intake:
+        return validate_intake_file(given, text, load_schema("intake"))
+    config, findings = load_config(root) if root else (None, [])
+    # Show config paths the way vault runs do: relative to the root as the user wrote it.
+    shown_root = os.path.normpath(os.path.join(os.path.dirname(os.path.normpath(given)),
+                                               os.pardir, os.pardir))
+    if shown_root != os.curdir:
+        findings = [replace(f, path=Path(shown_root, f.path).as_posix()) for f in findings]
+    return findings + validate_proposal_file(
+        given, text, load_schema("proposal"), config, root
     )
 
 

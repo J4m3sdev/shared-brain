@@ -94,8 +94,10 @@ class VaultTests(VaultTestCase):
                                      f"intake/proposals/{PROPOSAL_NAME}": proposal}), [])
         found = self.check({f"intake/proposals/{PROPOSAL_NAME}": proposal})
         self.assertEqual([(r, s) for _, _, r, s in found], [("source-event-missing", "warning")])
-        found = self.check({"intake/stray/x.md": "x"})
-        self.assertEqual([(r, s) for _, _, r, s in found], [("intake-layout", "warning")])
+        # A misplaced Markdown file is reported and also checked as an intake note.
+        found = {(r, s) for _, _, r, s in self.check({"intake/stray/x.md": "x"})}
+        self.assertIn(("intake-layout", "warning"), found)
+        self.assertIn(("intake-filename", "error"), found)
 
     def test_config_deny_list_and_bad_config(self):
         intake = (FIX / "intake" / INTAKE_NAME).read_text(encoding="utf-8")

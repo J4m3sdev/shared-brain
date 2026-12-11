@@ -168,7 +168,7 @@ class LongPathTests(unittest.TestCase):
         self.assertIn("op-path", problems("projects/" + "/".join(["b" * 200] * 6) + "/x.md"))
         self.assertEqual(problems("projects/" + "c" * 250 + ".md"), set())
         self.assertEqual(bv._vault_path_state(".", "intake/" + self.LONG), "error")
-        self.assertIsNotNone(bv._op_symlink_problem(".", "projects/" + self.LONG))
+        self.assertIsNotNone(bv._op_fs_problem(".", "projects/" + self.LONG))
 
     def test_vault_and_single_file(self):
         with tempfile.TemporaryDirectory() as root:

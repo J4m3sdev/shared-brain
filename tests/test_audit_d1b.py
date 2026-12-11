@@ -216,29 +216,19 @@ class SizeLimitTests(unittest.TestCase):
 
     def test_oversize_file_is_not_read_in_full(self):
         reads = []
-        real_fdopen = os.fdopen
+        real_read = os.read
 
-        class Counting:
-            def __init__(self, f):
-                self.f = f
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                self.f.close()
-
-            def read(self, n=-1):
-                data = self.f.read(n)
-                reads.append(len(data))
-                return data
+        def counting_read(fd, n):
+            data = real_read(fd, n)
+            reads.append(len(data))
+            return data
 
         with self.temp_vault({"intake/" + INTAKE_NAME: "x" * (3 * MAX_FILE_BYTES)}) as root:
-            bv.os.fdopen = lambda *args, **kwargs: Counting(real_fdopen(*args, **kwargs))
+            bv.os.read = counting_read
             try:
                 rules = [f.rule for f in validate_vault(root)]
             finally:
-                bv.os.fdopen = real_fdopen
+                bv.os.read = real_read
         self.assertEqual(rules, ["file-too-large"])
         self.assertEqual(sum(reads), MAX_FILE_BYTES + 1)
 
