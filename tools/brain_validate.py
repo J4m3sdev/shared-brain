@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -484,3 +485,336 @@ def scan_privacy(text: str) -> list[tuple[int, str]]:
             if pattern.regex.search(line):
                 hits.add((ln, pattern.name))
     return sorted(hits)
+
+
+# --------------------------------------------------------------------------
+# Shared helpers for file checks
+# --------------------------------------------------------------------------
+
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_SLUG = r"[a-z0-9][a-z0-9-]*"
+INTAKE_NAME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})-(" + _UUID + r")-(" + _SLUG + r")\.md$")
+PROPOSAL_NAME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})-(" + _SLUG + r")\.md$")
+CLAIMS_COLUMNS = ("claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition")
+VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)")
+_PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
+
+
+def _normalize(text: str) -> str:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _is_calendar_date(value: Any) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_aware_datetime(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def _key_lines(lines: list[str]) -> dict[str, int]:
+    """Map top-level frontmatter keys to their 1-based line numbers."""
+    out: dict[str, int] = {}
+    if not lines or lines[0].rstrip() != "---":
+        return out
+    for i in range(1, len(lines)):
+        if lines[i].rstrip() == "---":
+            break
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):", lines[i])
+        if m:
+            out.setdefault(m.group(1), i + 1)
+    return out
+
+
+def _schema_findings(path: str, errors: list[str], key_lines: dict, rule: str) -> list[Finding]:
+    out = []
+    for error in errors:
+        m = re.match(r"^\$\.([A-Za-z_][A-Za-z0-9_-]*)", error)
+        out.append(Finding(path, key_lines.get(m.group(1), 1) if m else 1, rule, error))
+    return out
+
+
+def _is_closing_fence(line: str, fence: str) -> bool:
+    s = line.strip()
+    return bool(s) and set(s) == {fence[0]} and len(s) >= len(fence)
+
+
+def _fenced_blocks(lines: list[str], offset: int = 1) -> list[tuple[int, str, list[str], bool]]:
+    """Return (open_line, info, content_lines, closed) per fenced block.
+
+    offset is the 1-based line number of lines[0].
+    """
+    blocks, i = [], 0
+    while i < len(lines):
+        m = _FENCE_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        start, fence, content, closed = i, m.group(1), [], False
+        i += 1
+        while i < len(lines):
+            if _is_closing_fence(lines[i], fence):
+                closed = True
+                break
+            content.append(lines[i])
+            i += 1
+        blocks.append((start + offset, m.group(2).lower(), content, closed))
+        i += 1
+    return blocks
+
+
+def _sections(lines: list[str], offset: int) -> tuple[dict[str, tuple[int, list[str]]], list[tuple[int, str]]]:
+    """Split Markdown into `## ` sections, ignoring headings inside fences.
+
+    Returns ({title: (heading_line, content_lines)}, [(line, duplicate_title)]).
+    """
+    sections: dict[str, tuple[int, list[str]]] = {}
+    duplicates: list[tuple[int, str]] = []
+    current = fence = None
+    for i, line in enumerate(lines):
+        ln = i + offset
+        if fence is None and not _FENCE_RE.match(line) and re.match(r"^#{1,2} ", line):
+            current = None
+            if line.startswith("## "):
+                title = line[3:].strip().rstrip("#").strip()
+                if title in sections:
+                    duplicates.append((ln, title))
+                else:
+                    sections[title] = (ln, [])
+                    current = title
+            continue
+        if fence is None:
+            m = _FENCE_RE.match(line)
+            if m:
+                fence = m.group(1)
+        elif _is_closing_fence(line, fence):
+            fence = None
+        if current is not None:
+            sections[current][1].append(line)
+    return sections, duplicates
+
+
+def _table_cells(row: str) -> list[str]:
+    s = row.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dict | None, str, int]:
+    try:
+        data, body, body_line = parse_frontmatter(text)
+    except FrontmatterError as e:
+        findings.append(Finding(path, e.line, "frontmatter", e.msg))
+        return None, "", 1
+    if data is None:
+        findings.append(Finding(path, 1, "frontmatter", "missing YAML frontmatter (file must start with '---')"))
+    return data, body, body_line
+
+
+# --------------------------------------------------------------------------
+# Intake notes
+# --------------------------------------------------------------------------
+
+def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
+    path = str(path)
+    findings: list[Finding] = []
+    lines = _normalize(text).split("\n")
+
+    m = INTAKE_NAME_RE.match(Path(path).name)
+    if not m:
+        findings.append(Finding(path, 1, "intake-filename",
+                                "filename must be YYYY-MM-DD-<uuid>-<agent>.md (lowercase uuid and agent)"))
+    elif not _is_calendar_date(m.group(1)):
+        findings.append(Finding(path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"))
+
+    for ln, name in scan_privacy(text):
+        findings.append(Finding(path, ln, f"privacy-{name}",
+                                f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault"))
+    for open_line, _, _, _ in _fenced_blocks(lines):
+        findings.append(Finding(path, open_line, "no-code-blocks",
+                                "fenced code blocks are not allowed in intake; summarise and cite instead"))
+
+    data, body, body_line = _parse_or_report(path, text, findings)
+    if data is None:
+        return findings
+    key_lines = _key_lines(lines)
+    findings += _schema_findings(path, validate_schema(data, schema), key_lines, "intake-schema")
+
+    value = data.get("date")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) and not _is_calendar_date(value):
+        findings.append(Finding(path, key_lines.get("date", 1), "invalid-date", f"date {value} is not a real calendar date"))
+    if m:
+        for key, expected in (("date", m.group(1)), ("event_id", m.group(2)), ("agent", m.group(3))):
+            value = data.get(key)
+            if isinstance(value, str) and value != expected:
+                findings.append(Finding(path, key_lines.get(key, 1), "filename-mismatch",
+                                        f"{key} {value!r} does not match filename part {expected!r}"))
+    if not body.strip():
+        findings.append(Finding(path, min(body_line, len(lines)), "empty-body", "intake note body is empty"))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Proposals
+# --------------------------------------------------------------------------
+
+def _path_under(path_key: str, entry: str) -> bool:
+    entry = entry.casefold()
+    if entry.endswith("/"):
+        return path_key.startswith(entry) or path_key == entry.rstrip("/")
+    return path_key == entry
+
+
+def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]]:
+    norm = op_path.replace("\\", "/")
+    parts = norm.split("/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return [("op-path", "must be vault-relative, not absolute")]
+    if ".." in parts:
+        return [("op-path", "must not contain a '..' segment")]
+    if any(part in ("", ".") for part in parts):
+        return [("op-path", "must not contain empty or '.' segments")]
+    problems = []
+    if config:
+        key = norm.casefold()
+        denied = [d for d in config.get("deny", []) if _path_under(key, d)]
+        if denied:
+            problems.append(("op-denied", f"targets denied path {denied[0]!r}"))
+        roots = config.get("writable_roots")
+        if roots and not any(_path_under(key, r) for r in roots):
+            problems.append(("op-not-writable", "is outside writable_roots"))
+    return problems
+
+
+def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
+    rows = [(heading_line + 1 + k, line.strip()) for k, line in enumerate(content) if line.strip().startswith("|")]
+    wanted = " | ".join(CLAIMS_COLUMNS)
+    if not rows:
+        return [Finding(path, heading_line, "claims-table", f"section needs a table with columns: {wanted}")]
+    header_line, header = rows[0]
+    if tuple(c.lower() for c in _table_cells(header)) != CLAIMS_COLUMNS:
+        return [Finding(path, header_line, "claims-table", f"table columns must be exactly: {wanted}")]
+    if len(rows) < 2 or not re.fullmatch(r"[\s|:-]+", rows[1][1]):
+        return [Finding(path, header_line, "claims-table", "table is missing its separator row")]
+    if len(rows) < 3:
+        return [Finding(path, header_line, "claims-table", "table has no claim rows")]
+    findings = []
+    for ln, row in rows[2:]:
+        cells = _table_cells(row)
+        if len(cells) != len(CLAIMS_COLUMNS):
+            findings.append(Finding(path, ln, "claims-table", f"row has {len(cells)} cells, expected {len(CLAIMS_COLUMNS)}"))
+        elif cells[1].strip("`") not in VERIFICATION_LEVELS:
+            findings.append(Finding(path, ln, "claims-table",
+                                    f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}"))
+    return findings
+
+
+def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
+                      config: dict | None) -> list[Finding]:
+    findings = []
+    blocks = _fenced_blocks(content, heading_line + 1)
+    for open_line, _, _, closed in blocks:
+        if not closed:
+            findings.append(Finding(path, open_line, "operations-block", "code fence is never closed"))
+    json_blocks = [b for b in blocks if b[1] == "json"]
+    if len(json_blocks) != 1:
+        findings.append(Finding(path, heading_line, "operations-block",
+                                f"section needs exactly one ```json block, found {len(json_blocks)}"))
+        return findings
+    open_line, _, body, closed = json_blocks[0]
+    if not closed:
+        return findings
+    try:
+        data = json.loads("\n".join(body))
+    except json.JSONDecodeError as e:
+        findings.append(Finding(path, open_line + e.lineno, "operations-json", f"invalid JSON: {e.msg} (column {e.colno})"))
+        return findings
+    errors = validate_schema(data, {"$ref": "#/$defs/operations"}, defs=schema.get("$defs", {}))
+    findings += [Finding(path, open_line, "operations-schema", error) for error in errors]
+    ops = data.get("operations") if isinstance(data, dict) else None
+    for i, op in enumerate(ops if isinstance(ops, list) else []):
+        if isinstance(op, dict) and isinstance(op.get("path"), str):
+            for rule, msg in _op_path_problems(op["path"], config):
+                findings.append(Finding(path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"))
+    return findings
+
+
+def validate_proposal_file(path, text: str, schema: dict, config: dict | None = None,
+                           vault_root=None) -> list[Finding]:
+    """Validate a proposal. config is the parsed publisher-config.json (deny list,
+    writable roots); vault_root enables the source_events existence check."""
+    path = str(path)
+    findings: list[Finding] = []
+    lines = _normalize(text).split("\n")
+
+    m = PROPOSAL_NAME_RE.match(Path(path).name)
+    if not m:
+        findings.append(Finding(path, 1, "proposal-filename", "filename must be YYYY-MM-DD-<proposal_id>.md"))
+    elif not _is_calendar_date(m.group(1)):
+        findings.append(Finding(path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"))
+
+    data, body, body_line = _parse_or_report(path, text, findings)
+    if data is None:
+        return findings
+    key_lines = _key_lines(lines)
+    findings += _schema_findings(path, validate_schema(data, schema), key_lines, "proposal-schema")
+
+    created = data.get("created_at")
+    if isinstance(created, str) and not _is_aware_datetime(created):
+        findings.append(Finding(path, key_lines.get("created_at", 1), "invalid-datetime",
+                                f"created_at {created!r} is not a real ISO 8601 date-time with offset"))
+    if m and isinstance(data.get("proposal_id"), str) and data["proposal_id"] != m.group(2):
+        findings.append(Finding(path, key_lines.get("proposal_id", 1), "filename-mismatch",
+                                f"proposal_id {data['proposal_id']!r} does not match filename part {m.group(2)!r}"))
+
+    events = data.get("source_events")
+    events_line = key_lines.get("source_events", 1)
+    for i, event in enumerate(events if isinstance(events, list) else []):
+        intake_path = event.get("intake_path") if isinstance(event, dict) else None
+        if not isinstance(intake_path, str) or not intake_path.startswith("intake/") or ".." in intake_path.split("/"):
+            continue
+        name_match = INTAKE_NAME_RE.match(intake_path.rsplit("/", 1)[-1])
+        if name_match and isinstance(event.get("event_id"), str) and event["event_id"] != name_match.group(2):
+            findings.append(Finding(path, events_line, "source-event-mismatch",
+                                    f"source_events[{i}].event_id does not match the uuid in its intake_path"))
+        if vault_root is not None and not (Path(vault_root) / intake_path).is_file():
+            findings.append(Finding(path, events_line, "source-event-missing",
+                                    f"source_events[{i}].intake_path {intake_path!r} not found in vault", "warning"))
+
+    body_lines = body.split("\n")
+    sections, duplicates = _sections(body_lines, body_line)
+    for ln, title in duplicates:
+        findings.append(Finding(path, ln, "duplicate-section", f"section '## {title}' appears more than once"))
+    for title in ("Claims & Provenance", "Operations"):
+        if title not in sections:
+            findings.append(Finding(path, body_line, "missing-section", f"missing required section '## {title}'"))
+    if "Claims & Provenance" in sections:
+        findings += _check_claims(path, *sections["Claims & Provenance"])
+    if data.get("mode") == "review_hold":
+        if "Review Holds" not in sections:
+            findings.append(Finding(path, body_line, "missing-section",
+                                    "mode review_hold requires a '## Review Holds' section"))
+        elif not "\n".join(sections["Review Holds"][1]).strip():
+            findings.append(Finding(path, sections["Review Holds"][0], "review-holds",
+                                    "'## Review Holds' must say what needs human approval"))
+    if "Operations" in sections:
+        findings += _check_operations(path, *sections["Operations"], schema, config)
+    return findings
