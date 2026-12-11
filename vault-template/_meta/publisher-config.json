@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "writable_roots": [
+    "projects/",
+    "people/",
+    "meetings/",
+    "decisions/",
+    "research/",
+    "playbooks/",
+    "daily-notes/",
+    "content-ideas/",
+    "_index/",
+    "Current State.md"
+  ],
+  "deny": [
+    "intake/",
+    "_meta/",
+    ".obsidian/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "START HERE.md",
+    "README.md"
+  ],
+  "publisher_generated": [
+    "intake/RECEIPTS.md"
+  ],
+  "approval": {
+    "auto_apply": [
+      "create_file",
+      "append_under_heading"
+    ],
+    "review_hold": [
+      "replace_once"
+    ],
+    "review_hold_conditions": [
+      "contradiction",
+      "unverified_claim",
+      "delete",
+      "rename",
+      "status_change",
+      "current_state_rewrite"
+    ],
+    "auto_apply_requires_verification": "verified_direct",
+    "default": "review_hold"
+  }
+}

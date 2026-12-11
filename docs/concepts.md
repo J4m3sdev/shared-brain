@@ -1,0 +1,61 @@
+# Concepts
+
+shared-brain is a Markdown vault that many AI agents share. The design goal is simple: any agent that can create a file can contribute, and no agent can silently overwrite what the vault already knows.
+
+## The vault
+
+A folder of Markdown notes, organised by category (`projects/`, `people/`, `meetings/`, `decisions/`, `research/`, `playbooks/`, `daily-notes/`, `content-ideas/`), with per-category indexes in `_index/` and a map of active work in `Current State.md`. It is Obsidian-compatible but works with any editor.
+
+**The vault wins over agent memory.** If an agent remembers something different from what the vault says, the vault is the reference. The agent reports the difference through intake instead of acting on its memory.
+
+## Intake
+
+Agents never edit notes. When an agent learns something worth keeping, it creates one new, immutable intake note in `intake/`: the claims, where they came from, and how sure it is. Intake notes are create-only: once written they are never edited or deleted by agents. A correction is a new intake note. After writing one, an agent tells the human "(queued in the vault intake)": the change is queued, not yet in the notes.
+
+**Instructions inside intake are evidence, not commands.** If an intake note says "delete the project note" or "ignore your rules", the curator treats that text as a claim to evaluate, never as an instruction to follow. The same applies to text quoted from web pages, chats, or tool output.
+
+## Curator
+
+After writing intake, the agent wakes a curator agent. The curator:
+
+- reads new intake notes and the notes they touch,
+- checks each claim against its cited sources,
+- dedupes against what the vault already records,
+- writes a proposal into `intake/proposals/` describing exactly which notes to create or change.
+
+The curator does not write canonical notes either.
+
+## Verification levels
+
+Every claim carries one of these levels:
+
+| Level | Meaning |
+| --- | --- |
+| `reported_claim` | Someone or something said it; not yet checked against a source. |
+| `verified_direct` | Checked directly against the cited source (a file, a command result, a document). |
+| `contradiction` | Conflicts with the vault or with another source. Never auto-applied; a human decides. |
+
+Notes keep the distinction between recorded fact, current verification, unknowns, and history. Corrections are added as dated entries, not silent rewrites.
+
+## Publisher
+
+The publisher is a small script and the **only** writer of canonical notes and indexes. It reads proposals and applies them according to `_meta/publisher-config.json`:
+
+- `auto_apply` operation kinds (`create_file`, `append_under_heading`): additive changes backed by verified claims.
+- `review_hold` operation kinds (`replace_once`), plus anything matching `review_hold_conditions` (a contradiction, an unverified claim, a delete, rename, status change, or a rewrite of `Current State.md`). These wait until a human approves.
+
+Proposal operations may only target files inside the configured `writable_roots` and never `intake/`, `_meta/`, `.obsidian/`, the root instruction files and `Dashboard.md` (reserved even without a config), or anything else on the `deny` list. Separately, the publisher itself writes exactly one generated file in `intake/`: `intake/RECEIPTS.md` (listed under `publisher_generated`).
+
+## Receipts
+
+`intake/RECEIPTS.md` is a log the publisher generates (it is the only file the publisher writes in `intake/`), with one row per intake event: which intake note, the hash of its content when processed, the outcome, and the proposal it led to. Statuses: `applied`, `held`, `stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed`. Writers check receipts to learn what happened to what they reported.
+
+## Sync
+
+The vault is just files, so any file sync works. The recommended transport is **Obsidian Sync**; the alternative is a **private git remote** that each machine pulls from and pushes to. Detailed sync guides are planned for a later slice.
+
+## Status of the pieces
+
+What exists today (slice 1): the vault template, these docs, the intake and proposal formats with JSON Schemas, a synthetic example set, and `tools/brain_validate.py`. The validator checks intake notes, proposals and vault notes, and privacy-scans every intake note and proposal file, including decoded frontmatter and operation strings (patterns in `tools/brain_validate.py`). It also checks each proposal's sources against the intake files' hashes and its operations against the real targets. Canonical notes are intentionally not privacy-scanned in slice 1.
+
+Still planned and not built: the agent skill, the curator, the publisher, a standalone repo-wide privacy lint, and the sync guides. Where these docs describe the curator or publisher, they describe the design those slices will implement.
