@@ -24,7 +24,8 @@ class ExampleVaultTests(unittest.TestCase):
             data, _, _ = parse_frontmatter(proposal.read_text(encoding="utf-8"))
             for event in data["source_events"]:
                 with self.subTest(proposal=proposal.name, intake=event["intake_path"]):
-                    actual = hashlib.sha256((SAMPLE / event["intake_path"]).read_bytes()).hexdigest()
+                    data_bytes = (SAMPLE / event["intake_path"]).read_bytes()
+                    actual = hashlib.sha256(data_bytes).hexdigest()
                     self.assertEqual(event["source_sha256"], actual)
                     cited.add(event["intake_path"])
         self.assertEqual(cited, {f"intake/{p.name}" for p in INTAKES})
