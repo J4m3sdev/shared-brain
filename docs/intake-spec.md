@@ -22,10 +22,10 @@ All five fields are required strings. No other fields are allowed.
 
 | Field | Rule |
 | --- | --- |
-| `source` | Where the claims came from: a path, document title, meeting, or session. Must contain a non-whitespace character (`"   "` fails). |
+| `source` | Where the claims came from: a path, document title, meeting, or session. Must contain a non-whitespace character (`"   "` fails, and so does a value of only Unicode whitespace such as no-break spaces). |
 | `agent` | Writing agent slug. Must equal the filename's `<agent>`. |
 | `date` | `YYYY-MM-DD`, a real date. Must equal the filename's date. |
-| `scope` | What the note is about: a note path, project, or topic. Must contain a non-whitespace character. |
+| `scope` | What the note is about: a note path, project, or topic. Must contain a non-whitespace character (Unicode whitespace does not count). |
 | `event_id` | Lowercase uuid. Must equal the filename's `<uuid>`, and no other intake note in the vault may use it. |
 
 ## Body
@@ -68,12 +68,15 @@ python3 tools/brain_new_intake.py --vault PATH --agent coder \
 ```
 
 - `--date` defaults to today (local time) and `--event-id` to a new random uuid4; `--title` adds an H1 above the body. Without a body option it writes a skeleton with `## Claims` and `## Context` sections and `TODO` lines, which is valid but meant to be filled in.
-- `source` and `scope` are written double-quoted with JSON escapes, so the validator decodes exactly the values you passed. The filename is built only from the validated date, uuid and agent slug, so it can never hold a path separator or `..`.
-- The note is checked with the validator's own intake checks (schema, filename, real date, size and line limits, code blocks, raw HTML, privacy including decoded values) and an `event_id` already used by a file in `intake/` is refused. Warnings refuse too. Any finding means nothing is written and exit `1`; only rule ids, line numbers and fixed messages are printed, never the values.
-- The vault root and `intake/` follow the validator's symlink policy: a symlinked vault root (also as `vlink/intake/..` or via `$PWD`) or a symlinked `intake/` is refused. The file is created with `O_CREAT|O_EXCL|O_NOFOLLOW` inside `intake/` opened without following symlinks, then synced. On systems without `O_NOFOLLOW` or `dir_fd` (Windows) `intake/` is `lstat`-checked and the file is created by name, which leaves a short race.
-- Retrying is safe: if the file already exists with identical bytes the result is `already exists (identical)` and exit `0`; if it exists with different bytes the result is `exists; intake is create-only` and exit `1`, and the file is never touched.
-- `--dry-run` checks the note and the vault layout, prints the vault-relative path and the full note, and writes nothing (exit `0`, or `1` if it would be refused). It does not check whether the file already exists.
-- Exit codes: `0` written, identical or a clean dry run; `1` refused (findings, a different file already there, a symlink, or a vault without `intake/`); `2` usage or internal error (bad flags, `--vault` is not an existing folder, an unreadable `--body-file`). A `--body-file` that is not UTF-8 is a refusal (`encoding`, exit `1`).
+- `source` and `scope` are written double-quoted with JSON escapes, so the validator decodes exactly the values you passed. The filename is built only from the validated date, uuid and agent slug, so it can never hold a path separator or `..`. The agent slug is also privacy-scanned ignoring case (it becomes part of the filename), and the filename must fit in 255 bytes (`intake-filename`), so the slug can be at most 204 characters.
+- The note is checked with the validator's own intake checks (schema, filename, real date, size and line limits, code blocks, raw HTML, privacy including decoded values) and an `event_id` already used by a file in `intake/` is refused. Warnings refuse too. Any finding means nothing is written and exit `1`.
+- Nothing you pass is echoed: findings show only rule ids, line numbers, fixed messages and fixed paths (`vault` for the vault root, `intake` or `intake/` for the folder, `intake/<name>` for the note, `--body-file`), never the `--vault` text. A bad or missing option prints only the option's name and exits `2`.
+- **Open once.** The vault root is checked with the validator's symlink policy (a symlinked root, also as `vlink/intake/..` or via `$PWD`, is refused as `symlink` on `vault`), then opened once with `O_DIRECTORY|O_NOFOLLOW`; `intake/` is opened relative to that handle with `O_NOFOLLOW`, and every later step works relative to the `intake/` handle, so swapping the root or `intake/` for a symlink midway is refused, not followed. On systems without `O_NOFOLLOW` or `dir_fd` (Windows) the root and `intake/` are `lstat`-checked and used by path, which leaves a short race.
+- **Lock.** Writers take an exclusive `flock` on `intake/` and hold it across the `event_id` scan and the publish, so two writers cannot both claim one `event_id`. A writer that cannot get the lock within 10 seconds is refused as `busy` (exit `1`); the environment variable `BRAIN_NEW_INTAKE_LOCK_TIMEOUT` (seconds) shortens that wait and exists for tests. Without `fcntl` (Windows), or on a file system that refuses `flock`, the write goes ahead unlocked (best effort).
+- **Atomic publish.** The note is written to a temporary `intake/.tmp-<random>` file (created with `O_CREAT|O_EXCL|O_NOFOLLOW`, then synced) and published with `link()` under its final name, which fails rather than replacing an existing file; the temporary name is then removed and the folder synced. So the final name never shows a partial note. If the run is killed in between, a `.tmp-` file may be left behind; the validator reports it only as an `intake-layout` warning, and it can be deleted. Where `link()` is not supported (`EPERM`, `EXDEV`, `ENOTSUP` and the like) the note is created directly under its final name with `O_CREAT|O_EXCL|O_NOFOLLOW`; if that write fails, the file is removed only when it is still the one this run created.
+- **Retry.** If the final name already exists: a regular file with identical bytes gives `already exists (identical)` and exit `0`; different bytes, or anything that is not a regular file (a folder, pipe, symlink, unreadable or oversized file), gives `exists` and exit `1`, and nothing is touched. The existing file is opened with `O_NOFOLLOW|O_NONBLOCK` and read up to the 1 MiB limit; where `O_NOFOLLOW` is missing it is not opened at all and the result is `exists`.
+- `--dry-run` checks the note, the filename length and the vault layout, prints the full vault-relative path and the note (control characters escaped, newlines kept), and writes nothing (exit `0`, or `1` if it would be refused). It does not take the lock or check whether the file already exists.
+- Exit codes: `0` written, identical or a clean dry run; `1` refused (findings, `exists`, `busy`, a symlink, or a vault without `intake/`); `2` usage or internal error (bad flags, `--vault` is not an existing folder, an unreadable `--body-file`); `130` interrupted (Ctrl-C; any temporary file is removed). A `--body-file` that is not UTF-8 is a refusal (`encoding`, exit `1`).
 - Text output prints the vault-relative path written; `--format json` prints `{"path", "status", "findings"}` with `status` one of `written`, `identical`, `dry-run` (which adds `note`) or `refused`.
 
 ### Generator rule ids
@@ -82,9 +85,10 @@ Besides the intake rules below (and `symlink`, `file-error`), the generator can 
 
 | Rule | Meaning |
 | --- | --- |
-| `exists` | The target file already exists with different bytes; intake is create-only, so it is never overwritten. |
+| `exists` | The final name already exists with different bytes, or as something other than a regular file it can read safely; intake is create-only, so it is never touched. |
 | `intake-missing` | The vault has no `intake/` folder, or `intake/` is not a folder. |
 | `duplicate-event-id` | Another file in `intake/` already uses this `event_id` in its filename. |
+| `busy` | Another writer held the `intake/` lock for the whole wait. |
 
 ## Supported YAML frontmatter subset
 

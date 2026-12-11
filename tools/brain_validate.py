@@ -1227,6 +1227,12 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     key_lines = _key_lines(lines)
     findings += _frontmatter_privacy_findings(path, data, key_lines, body_line - 2, raw_hits)
     findings += _schema_findings(path, validate_schema(data, schema), key_lines, "intake-schema")
+    for key in ("source", "scope"):
+        value = data.get(key)
+        if isinstance(value, str) and value and not value.strip():
+            # The schema's ASCII \S accepts a no-break space; Unicode whitespace is blank too.
+            findings.append(Finding(path, key_lines.get(key, 1), "intake-schema",
+                                    f"$.{key}: must contain a non-whitespace character"))
 
     value = data.get("date")
     looks_like_date = isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
@@ -2200,7 +2206,12 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
 
 
 def validate_vault(root) -> list[Finding]:
-    """Validate a vault (or an examples root holding only intake/). Paths are vault-relative."""
+    """Validate a vault (or an examples root holding only intake/). Paths are vault-relative.
+
+    A symlinked vault root is refused exactly as on the command line: one symlink
+    finding, nothing read."""
+    if vault_root_symlink(os.fspath(root)) is not None or os.path.islink(root):
+        return [symlink_finding(".", True)]
     root = Path(root)
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
