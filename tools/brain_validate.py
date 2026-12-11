@@ -13,8 +13,10 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -72,6 +74,7 @@ class FrontmatterError(ValueError):
 _KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*))?$")
 _INT_RE = re.compile(r"^[-+]?[0-9]+$")
 _UNSUPPORTED_START = tuple("{}&*!|>%@`#,]")
+_MAX_INT_DIGITS = 1000  # same limit on every Python version (3.11+ refuses 4300+ digits)
 
 
 def parse_frontmatter(text: str) -> tuple[dict | None, str, int]:
@@ -187,7 +190,11 @@ def _set_map_value(mapping: dict, key: str, rest: str, ln: int) -> None:
         raise FrontmatterError(ln, f"duplicate key '{key}'")
     if not rest:
         raise FrontmatterError(ln, f"key '{key}' has no value (nested blocks are not supported)")
-    mapping[key] = _parse_value(rest, ln)
+    if rest.startswith("["):
+        raise FrontmatterError(
+            ln, f"key '{key}': lists are not allowed inside a list of mappings (flat values only)"
+        )
+    mapping[key] = _parse_value(rest, ln, allow_list=False)
 
 
 def _check_tail(tail: str, ln: int) -> None:
@@ -244,7 +251,12 @@ def _parse_plain(s: str, ln: int) -> Any:
     if s in ("false", "False", "FALSE"):
         return False
     if _INT_RE.match(s):
-        return int(s)
+        if len(s) > _MAX_INT_DIGITS:
+            raise FrontmatterError(ln, f"integer has more than {_MAX_INT_DIGITS} digits")
+        try:
+            return int(s)
+        except ValueError:
+            raise FrontmatterError(ln, "integer is too long to parse") from None
     return s
 
 
@@ -323,6 +335,17 @@ def _type_name(value: Any) -> str:
     return type(value).__name__
 
 
+@lru_cache(maxsize=None)
+def _schema_regex(pattern: str) -> re.Pattern:
+    """Compile a schema pattern the way JSON Schema means it: ASCII classes, and a
+    final `$` that matches only at the very end (Python's `$` also matches before
+    a trailing newline)."""
+    trailing_backslashes = len(pattern[:-1]) - len(pattern[:-1].rstrip("\\"))
+    if pattern.endswith("$") and trailing_backslashes % 2 == 0:
+        pattern = pattern[:-1] + r"\Z"
+    return re.compile(pattern, re.ASCII)
+
+
 def _same(a: Any, b: Any) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
@@ -358,7 +381,7 @@ def validate_schema(
     if isinstance(instance, str):
         if "minLength" in schema and len(instance) < schema["minLength"]:
             errors.append(f"{path}: must be at least {schema['minLength']} character(s)")
-        if "pattern" in schema and not re.search(schema["pattern"], instance):
+        if "pattern" in schema and not _schema_regex(schema["pattern"]).search(instance):
             errors.append(f"{path}: {instance!r} does not match pattern {schema['pattern']}")
 
     if isinstance(instance, list):
@@ -408,22 +431,33 @@ class PrivacyPattern(NamedTuple):
 
 
 _DOT = r"\."
+_AT = "@"
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _HEX4 = r"[0-9a-f]{1,4}"
 _HEX4_RUN = _HEX4 + r"(?::" + _HEX4 + r"){0,6}"
 _TAILNET = "ts" + _DOT + "net"
-_PRIVATE_SUFFIX = r"(?:" + _TAILNET + r"|local|lan|internal|home" + _DOT + r"arpa)"
+_PRIVATE_SUFFIX = (
+    r"(?:" + _TAILNET + r"|localdomain|local|lan|internal|intranet|corp|home" + _DOT + r"arpa)"
+)
+# A hostname ends at a non-word, non-hyphen character; a dot only ends it when no
+# word character follows, so `settings.local.json` is a file name, not a host.
+_HOST_END = r"(?![\w-]|" + _DOT + r"\w)"
 _KEY_WORDS = (
-    r"(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key"
+    r"(?i:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key"
     r"|auth[_-]?token|access[_-]?token|token)"
 )
-_PLACEHOLDER = r"(?!<|\*{3}|redacted\b|none\b|null\b)"
+# Values that are clearly not secrets: <placeholders>, ***, redacted, none, null.
+_PLACEHOLDER = r"(?!(?i:<|\*{3}|redacted\b|none\b|null\b|changeme\b))"
+# A secret-looking value has a digit, or an upper-case letter or symbol after its first
+# character; plain lower-case words ("password: changed") are prose.
+_SECRETISH = r"""(?=[^\s"'<]*[0-9]|[^\s"'<]+[A-Z_!#$%^&*+=/~-])"""
+_B64URL = r"[A-Za-z0-9_-]"
 
 PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv4-address",
         re.compile(
-            r"(?<![0-9.])" + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
+            r"(?<![0-9.])(?<![Vv])(?<![Vv]ersion )" + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
             + r"(?![0-9]|" + _DOT + r"[0-9])"
         ),
         "IPv4 address literal",
@@ -432,10 +466,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
         "ipv6-address",
         re.compile(
             r"(?<![0-9a-z:])(?:" + _HEX4 + r"(?::" + _HEX4 + r"){7}|"
-            + _HEX4_RUN + r"::(?:" + _HEX4_RUN + r")?)(?![0-9a-z:])",
+            + _HEX4_RUN + r"::(?:" + _HEX4_RUN + r")?|::1)(?![0-9a-z:])",
             re.IGNORECASE,
         ),
-        "IPv6 address literal (full or compressed with a leading group)",
+        "IPv6 address literal (full, compressed, or the ::1 loopback)",
     ),
     PrivacyPattern(
         "mac-address",
@@ -449,15 +483,34 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
         "private-hostname",
         re.compile(
             r"(?<![0-9a-z.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:" + _DOT + r"[a-z0-9-]+)*"
-            + _DOT + _PRIVATE_SUFFIX + r"(?![0-9a-z-])",
+            + _DOT + _PRIVATE_SUFFIX + _HOST_END,
             re.IGNORECASE,
         ),
         "tailnet or internal hostname",
     ),
     PrivacyPattern(
+        "email-address",
+        re.compile(
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+" + _AT + r"[A-Za-z0-9-]+(?:" + _DOT
+            + r"[A-Za-z0-9-]+)*" + _DOT + r"[A-Za-z]{2,}\b"
+        ),
+        "email address",
+    ),
+    PrivacyPattern(
+        "url-credentials",
+        re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:" + _AT + r"]+:[^\s/" + _AT + r"]+" + _AT,
+                   re.IGNORECASE),
+        "user name and password inside a URL",
+    ),
+    PrivacyPattern(
         "private-key",
         re.compile("-----" + "BEGIN" + r" (?:[A-Z0-9]+ )*" + "PRIVATE" + " KEY" + "-----"),
         "PEM private key block",
+    ),
+    PrivacyPattern(
+        "pgp-private-key",
+        re.compile("-----" + "BEGIN" + " PGP " + "PRIVATE" + " KEY" + " BLOCK-----"),
+        "PGP private key block",
     ),
     PrivacyPattern(
         "github-token",
@@ -471,6 +524,24 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
         "api-key",
         re.compile(r"(?<![A-Za-z0-9_-])" + "s" + "k-" + r"[A-Za-z0-9_-]{20,}"),
         "secret API key with an sk- style prefix",
+    ),
+    PrivacyPattern(
+        "stripe-style-key",
+        re.compile(r"(?<![A-Za-z0-9_])" + "[sr]" + "k_" + r"(?:live|test)_[A-Za-z0-9]{10,}"),
+        "live or test secret key with an sk_live_ / sk_test_ style prefix",
+    ),
+    PrivacyPattern(
+        "google-api-key",
+        re.compile(r"(?<![A-Za-z0-9_-])" + "AI" + "za" + r"[0-9A-Za-z_-]{35}"),
+        "Google API key",
+    ),
+    PrivacyPattern(
+        "jwt",
+        re.compile(
+            r"(?<![A-Za-z0-9_-])" + "ey" + "J" + _B64URL + r"{8,}" + _DOT + _B64URL + r"{8,}"
+            + _DOT + _B64URL + r"{8,}"
+        ),
+        "JSON Web Token",
     ),
     PrivacyPattern(
         "aws-access-key",
@@ -489,9 +560,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     ),
     PrivacyPattern(
         "secret-assignment",
+        # Matches DB_PASSWORD=..., api_key: ..., and JSON "password": "...".
         re.compile(
-            r"\b" + _KEY_WORDS + r"\s*[:=]\s*" + _PLACEHOLDER + r"[\"']?[^\s\"'<]{6,}",
-            re.IGNORECASE,
+            r"(?<![A-Za-z0-9])" + _KEY_WORDS + r"(?![A-Za-z0-9])[\"']?\s*[:=]\s*[\"']?"
+            + _PLACEHOLDER + _SECRETISH + r"[^\s\"'<]{6,}"
         ),
         "password, secret or token assigned a value",
     ),
@@ -499,7 +571,12 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
 
 
 def scan_privacy(text: str) -> list[tuple[int, str]]:
-    """Return sorted, unique (line, pattern_name) hits; lines are 1-based."""
+    """Return sorted, unique (line, pattern_name) hits; lines are 1-based.
+
+    Only intake notes and proposals are scanned. Notes in the canonical vault
+    folders are intentionally not scanned: they are written by the publisher from
+    proposals that were already scanned, and humans may edit them directly.
+    """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     hits = set()
     for ln, line in enumerate(text.split("\n"), 1):
@@ -544,8 +621,11 @@ def _is_calendar_date(value: Any) -> bool:
 def _is_aware_datetime(value: Any) -> bool:
     if not isinstance(value, str):
         return False
+    value = value[:-1] + "+00:00" if value.endswith("Z") else value
+    # Python 3.10 only accepts 3 or 6 fractional digits; normalise to 6 like 3.11+ does.
+    value = re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], value, count=1)
     try:
-        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return False
     return parsed.tzinfo is not None
@@ -644,6 +724,14 @@ def _table_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
 
 
+def _privacy_findings(path: str, text: str) -> list[Finding]:
+    return [
+        Finding(path, ln, f"privacy-{name}",
+                f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault")
+        for ln, name in scan_privacy(text)
+    ]
+
+
 def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dict | None, str, int]:
     try:
         data, body, body_line = parse_frontmatter(text)
@@ -679,13 +767,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
             path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
         ))
 
-    for ln, name in scan_privacy(text):
-        findings.append(Finding(
-            path,
-            ln,
-            f"privacy-{name}",
-            f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault",
-        ))
+    findings += _privacy_findings(path, text)
     for open_line, _, _, _ in _fenced_blocks(lines):
         findings.append(Finding(
             path,
@@ -749,22 +831,57 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
     if any(part in ("", ".") for part in parts):
         return [("op-path", "must not contain empty or '.' segments")]
     problems = []
+    if any(ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) in ("Cc", "Cf")
+           for c in op_path):
+        problems.append(("op-path", "must not contain control, bidi or other format characters"))
+    if ":" in norm:
+        problems.append(("op-path", "must not contain ':'"))
+    if any(part != part.rstrip(" .") for part in parts):
+        problems.append(("op-path", "segments must not end with a space or a dot"))
+    if any(part.startswith(".") for part in parts):
+        problems.append(("op-path", "must not target dot-files or dot-folders"))
     if config:
         key = norm.casefold()
         denied = [d for d in config.get("deny", []) if _path_under(key, d)]
         if denied:
             problems.append(("op-denied", f"targets denied path {denied[0]!r}"))
-        roots = config.get("writable_roots")
-        if roots and not any(_path_under(key, r) for r in roots):
+        roots = config.get("writable_roots") or []
+        if any(r.endswith("/") and key == r.casefold().rstrip("/") for r in roots):
+            problems.append(
+                ("op-not-writable", "names a writable root folder; target a file in it")
+            )
+        elif roots and not any(_path_under(key, r) for r in roots):
             problems.append(("op-not-writable", "is outside writable_roots"))
     return problems
 
 
+def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
+    """Rows of the first pipe table in a section, skipping fenced code blocks.
+
+    The table ends at the first line that is not a table row (a blank line, usually).
+    """
+    rows: list[tuple[int, str]] = []
+    fence = None
+    for k, line in enumerate(content):
+        if fence is not None:
+            if _is_closing_fence(line, fence):
+                fence = None
+            continue
+        m = _FENCE_RE.match(line)
+        if m:
+            if rows:
+                break
+            fence = m.group(1)
+            continue
+        if line.strip().startswith("|"):
+            rows.append((heading_line + 1 + k, line.strip()))
+        elif rows:
+            break
+    return rows
+
+
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
-    rows = [
-        (heading_line + 1 + k, line.strip()) for k,
-        line in enumerate(content) if line.strip().startswith("|")
-    ]
+    rows = _table_rows(heading_line, content)
     wanted = " | ".join(CLAIMS_COLUMNS)
     if not rows:
         return [Finding(
@@ -789,13 +906,18 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
                 "claims-table",
                 f"row has {len(cells)} cells, expected {len(CLAIMS_COLUMNS)}",
             ))
-        elif cells[1].strip("`") not in VERIFICATION_LEVELS:
+            continue
+        if cells[1].strip("`") not in VERIFICATION_LEVELS:
             findings.append(Finding(
                 path,
                 ln,
                 "claims-table",
                 f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}",
             ))
+        empty = [col for col, cell in zip(CLAIMS_COLUMNS, cells, strict=True) if not cell]
+        if empty:
+            findings.append(Finding(path, ln, "claims-empty-cell",
+                                    f"empty cell(s): {', '.join(empty)}", "warning"))
     return findings
 
 
@@ -830,6 +952,10 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             f"invalid JSON: {e.msg} (column {e.colno})",
         ))
         return findings
+    except (ValueError, RecursionError) as e:
+        findings.append(Finding(path, open_line, "operations-json",
+                                f"invalid JSON: {type(e).__name__}"))
+        return findings
     errors = validate_schema(data, {"$ref": "#/$defs/operations"}, defs=schema.get("$defs", {}))
     findings += [Finding(path, open_line, "operations-schema", error) for error in errors]
     ops = data.get("operations") if isinstance(data, dict) else None
@@ -859,6 +985,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
         findings.append(Finding(
             path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
         ))
+    findings += _privacy_findings(path, text)
 
     data, body, body_line = _parse_or_report(path, text, findings)
     if data is None:
@@ -946,7 +1073,7 @@ CONFIG_PATH = "_meta/publisher-config.json"
 _SKIP_DIRS = {".git", ".obsidian", ".trash"}
 _INTAKE_SPECIAL = {"README.md", "RECEIPTS.md"}
 _WIKI_LINK_RE = re.compile(r"!?\[\[([^\[\]\n]+?)\]\]")
-_INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def _vault_files(root: Path) -> list[str]:
@@ -978,9 +1105,41 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         return None, [Finding(
             CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})"
         )]
+    except (ValueError, RecursionError) as e:
+        return None, [Finding(CONFIG_PATH, 1, "config-json", f"invalid JSON: {type(e).__name__}")]
     if not isinstance(config, dict):
         return None, [Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")]
     return config, []
+
+
+def _mask_inline_code(line: str) -> str:
+    """Blank out `code spans` in linear time.
+
+    A span opens with a run of N backticks and closes at the next run of exactly N.
+    """
+    if "`" not in line:
+        return line
+    runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(line)]
+    by_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(index)
+    pointer = dict.fromkeys(by_length, 0)
+    chars = list(line)
+    i = 0
+    while i < len(runs):
+        start, end = runs[i]
+        same = by_length[end - start]
+        p = pointer[end - start]
+        while p < len(same) and same[p] <= i:
+            p += 1
+        pointer[end - start] = p
+        if p == len(same):
+            i += 1
+            continue
+        close = same[p]
+        chars[start:runs[close][1]] = " " * (runs[close][1] - start)
+        i = close + 1
+    return "".join(chars)
 
 
 def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
@@ -996,7 +1155,7 @@ def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
         if m:
             fence = m.group(1)
             continue
-        line = _INLINE_CODE_RE.sub(lambda c: " " * len(c.group(0)), line)
+        line = _mask_inline_code(line)
         for link in _WIKI_LINK_RE.finditer(line):
             target = link.group(1).split("|", 1)[0].split("#", 1)[0].strip().rstrip("\\").strip()
             if target and target not in files and target + ".md" not in files:
@@ -1085,7 +1244,11 @@ def validate_vault(root) -> list[Finding]:
     files = _vault_files(root)
     file_set, examples = set(files), is_examples_root(root)
     for rel in files:
-        findings += _check_vault_file(root, rel, file_set, config, schemas, examples)
+        try:
+            findings += _check_vault_file(root, rel, file_set, config, schemas, examples)
+        except Exception as e:  # noqa: BLE001 - one bad file must not abort the run
+            findings.append(Finding(rel, 1, "file-error",
+                                    f"unexpected {type(e).__name__} while checking this file"))
     return sort_findings(findings)
 
 
@@ -1101,15 +1264,19 @@ def validate_single_file(path) -> list[Finding]:
     """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/)."""
     path = Path(path)
     parent = path.resolve().parent
-    text = path.read_text(encoding="utf-8")
-    if parent.name == "proposals":
+    is_proposal = parent.name == "proposals"
+    if is_proposal or (parent.name == "intake" and path.name not in _INTAKE_SPECIAL):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return [Finding(str(path), 1, "encoding", "file is not valid UTF-8")]
+        if not is_proposal:
+            return validate_intake_file(str(path), text, load_schema("intake"))
         root = parent.parent.parent if parent.parent.name == "intake" else None
         config, findings = load_config(root) if root else (None, [])
         return findings + validate_proposal_file(
             str(path), text, load_schema("proposal"), config, root
         )
-    if parent.name == "intake" and path.name not in _INTAKE_SPECIAL:
-        return validate_intake_file(str(path), text, load_schema("intake"))
     raise UsageError(
         f"{path}: only intake notes and proposals can be validated alone; "
         "pass the vault folder instead"
