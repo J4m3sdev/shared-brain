@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -339,6 +341,28 @@ def _parse_inline_list(s: str, ln: int) -> list:
 _SUPPORTED = {"type", "required", "properties", "pattern", "enum", "additionalProperties",
               "items", "oneOf", "minLength", "minItems", "const", "$ref"}
 _ANNOTATIONS = {"$schema", "$id", "$defs", "title", "description", "$comment"}
+
+
+class StrictJSONError(ValueError):
+    """Valid-looking JSON that is still refused: duplicate member names, NaN, Infinity."""
+
+
+def _unique_members(pairs: list) -> dict:
+    out: dict = {}
+    for key, value in pairs:
+        if key in out:
+            raise StrictJSONError("duplicate object member name")
+        out[key] = value
+    return out
+
+
+def _reject_constant(_name: str):
+    raise StrictJSONError("NaN and Infinity are not valid JSON")
+
+
+def _strict_json_loads(text: str) -> Any:
+    """json.loads that refuses duplicate member names at any depth and NaN/Infinity."""
+    return json.loads(text, object_pairs_hook=_unique_members, parse_constant=_reject_constant)
 
 
 def load_schema(name: str) -> dict:
@@ -763,6 +787,9 @@ def _is_aware_datetime(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     value = value[:-1] + "+00:00" if value.endswith("Z") else value
+    offset = re.search(r"[+-]([0-9]{2}):([0-9]{2})$", value)
+    if offset and (int(offset.group(1)) > 23 or int(offset.group(2)) > 59):
+        return False
     # Python 3.10 only accepts 3 or 6 fractional digits; normalise to 6 like 3.11+ does.
     value = re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], value, count=1)
     try:
@@ -876,6 +903,19 @@ def _table_cells(row: str) -> list[str]:
     if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
     return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+def _html_comment_findings(path: str, body: str, body_line: int,
+                           severity: str) -> list[Finding]:
+    """'<!--' outside code in a note body: a comment can hide headings or an operations
+    block from a reader while text tools still see them."""
+    lines = body.split("\n")
+    return [
+        Finding(path, body_line + i, "html-comment",
+                "HTML comments are not allowed here; write the text plainly", severity)
+        for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True))
+        if not is_code and "<!--" in line
+    ]
 
 
 def _privacy_findings(path: str, text: str, hits=None) -> list[Finding]:
@@ -1108,6 +1148,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
         findings.append(Finding(
             path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
         ))
+    findings += _html_comment_findings(path, body, body_line, "warning")
     return findings
 
 
@@ -1158,16 +1199,31 @@ def _bad_path_char(c: str) -> bool:
     )
 
 
+# Never a valid operation target, with or without a config; a config's deny list can
+# only add to this. Folder entries cover everything below them. Matching ignores case.
+RESERVED_TARGETS = ("intake/", "_meta/", ".obsidian/", "AGENTS.md", "CLAUDE.md",
+                    "START HERE.md", "README.md", "Dashboard.md")
+
+
+def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
+    key = posixpath.normpath(norm).lstrip("/").casefold()
+    deny = tuple(config.get("deny", [])) if config else ()
+    if any(_path_under(key, entry) for entry in RESERVED_TARGETS + deny):
+        return [("op-denied", "targets a reserved or denied path")]
+    return []
+
+
 def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]]:
     norm = op_path.replace("\\", "/")
     parts = norm.split("/")
+    reserved = _reserved_problem(norm, config)
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
-        return [("op-path", "must be vault-relative, not absolute")]
+        return [("op-path", "must be vault-relative, not absolute")] + reserved
     if ".." in parts:
-        return [("op-path", "must not contain a '..' segment")]
+        return [("op-path", "must not contain a '..' segment")] + reserved
     if any(part in ("", ".") for part in parts):
-        return [("op-path", "must not contain empty or '.' segments")]
-    problems = []
+        return [("op-path", "must not contain empty or '.' segments")] + reserved
+    problems = list(reserved)
     if any(_bad_path_char(c) for c in op_path):
         problems.append((
             "op-path",
@@ -1190,9 +1246,6 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
         problems.append(("op-path", "must not target dot-files or dot-folders"))
     if config is not None:
         key = norm.casefold()
-        denied = [d for d in config.get("deny", []) if _path_under(key, d)]
-        if denied:
-            problems.append(("op-denied", "targets a path on the deny list"))
         roots = config.get("writable_roots", [])
         if any(r.endswith("/") and key == r.casefold().rstrip("/") for r in roots):
             problems.append(
@@ -1348,8 +1401,40 @@ def _decoded_privacy_findings(path: str, open_line: int, body: list[str], ops: l
     ]
 
 
+AUTO_APPLY_OPS = ("create_file", "append_under_heading")
+OP_KINDS = ("create_file", "replace_once", "append_under_heading")
+
+
+def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> list[Finding]:
+    """create_file must not overwrite; edits need an existing target whose bytes match
+    expected_sha256. Only called when the vault root is a real vault."""
+    rel = op["path"].replace("\\", "/")
+    state = _vault_path_state(vault_root, rel)
+    kind = op.get("op")
+    if kind == "create_file":
+        if state == "file":
+            return [Finding(path, line, "create-exists",
+                            f"operations[{i}]: create_file target already exists")]
+        return []
+    if kind not in ("replace_once", "append_under_heading"):
+        return []
+    if state == "missing":
+        return [Finding(path, line, "target-missing", f"operations[{i}]: target does not exist")]
+    if state != "file" or not isinstance(op.get("expected_sha256"), str):
+        return []  # reported by the path checks or the schema
+    data, problem = _read_nofollow(rel, os.fspath(vault_root))
+    if problem is not None:
+        return [Finding(path, line, "file-error",
+                        f"operations[{i}]: target could not be read to check expected_sha256")]
+    if hashlib.sha256(data).hexdigest() != op["expected_sha256"]:
+        return [Finding(path, line, "expected-hash-mismatch",
+                        f"operations[{i}].expected_sha256 does not match the target file")]
+    return []
+
+
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
-                      config: dict | None, vault_root=None, raw_hits=()) -> list[Finding]:
+                      config: dict | None, vault_root=None, raw_hits=(),
+                      auto_apply: bool = False, check_targets: bool = False) -> list[Finding]:
     findings = []
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
@@ -1370,7 +1455,10 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     if not closed:
         return findings
     try:
-        data = json.loads("\n".join(body))
+        data = _strict_json_loads("\n".join(body))
+    except StrictJSONError as e:
+        findings.append(Finding(path, open_line, "operations-json", f"invalid JSON: {e}"))
+        return findings
     except json.JSONDecodeError as e:
         findings.append(Finding(
             path,
@@ -1389,6 +1477,11 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     ops = ops if isinstance(ops, list) else []
     findings += _decoded_privacy_findings(path, open_line, body, ops, raw_hits)
     for i, op in enumerate(ops):
+        kind = op.get("op") if isinstance(op, dict) else None
+        if auto_apply and kind in OP_KINDS and kind not in AUTO_APPLY_OPS:
+            findings.append(Finding(path, open_line, "auto-apply-ineligible",
+                                    f"operations[{i}]: auto_apply allows only create_file and"
+                                    " append_under_heading"))
         if not (isinstance(op, dict) and isinstance(op.get("path"), str)):
             continue
         problems = _op_path_problems(op["path"], config)
@@ -1400,6 +1493,47 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             findings.append(Finding(
                 path, open_line, rule, f"operations[{i}].path {msg}"
             ))
+        if check_targets and not problems:
+            findings += _op_target_findings(path, open_line, i, op, vault_root)
+    return findings
+
+
+def _provenance_findings(path: str, line: int, i: int, event: dict,
+                         vault_root) -> list[Finding]:
+    """The cited intake file must hash to source_sha256 and carry the same event_id."""
+    data, problem = _read_nofollow(event["intake_path"], os.fspath(vault_root))
+    if problem is not None:
+        return [Finding(path, line, "source-event-path",
+                        f"source_events[{i}].intake_path could not be read safely")]
+    findings = []
+    expected = event.get("source_sha256")
+    if isinstance(expected, str) and hashlib.sha256(data).hexdigest() != expected:
+        findings.append(Finding(path, line, "source-hash-mismatch",
+                                f"source_events[{i}].source_sha256 does not match the intake"
+                                " file"))
+    try:
+        cited, _, _ = parse_frontmatter(data.decode("utf-8"))
+    except (FrontmatterError, UnicodeDecodeError):
+        cited = None  # the intake note's own check reports it
+    cited_id = cited.get("event_id") if isinstance(cited, dict) else None
+    if isinstance(cited_id, str) and cited_id != event.get("event_id"):
+        findings.append(Finding(path, line, "source-event-mismatch",
+                                f"source_events[{i}].event_id does not match the event_id in"
+                                " the cited intake note"))
+    return findings
+
+
+def _auto_apply_claim_findings(path: str, sections: dict) -> list[Finding]:
+    if "Claims & Provenance" not in sections:
+        return []
+    rows = _table_rows(*sections["Claims & Provenance"])
+    findings = []
+    for ln, row in rows[2:]:
+        cells = _table_cells(row)
+        level = cells[1].strip("`") if len(cells) == len(CLAIMS_COLUMNS) else None
+        if level in VERIFICATION_LEVELS and level != "verified_direct":
+            findings.append(Finding(path, ln, "auto-apply-ineligible",
+                                    "auto_apply needs every claim to be verified_direct"))
     return findings
 
 
@@ -1466,13 +1600,17 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
                 f"source_events[{i}].event_id does not match the uuid in its intake_path",
             ))
         state, length_problem = "file", _path_length_problem(intake_path)
+        on_disk = False
         if length_problem:
             state = "error"
         elif vault_root is not None:
             if name_match and intake_path == "intake/" + name_match.group(0):
                 state = _vault_path_state(vault_root, intake_path)
+                on_disk = state == "file"
             else:
                 state = "file"  # the schema already reports a malformed intake_path
+        if on_disk:
+            findings += _provenance_findings(path, events_line, i, event, vault_root)
         if state == "error":
             findings.append(Finding(
                 path,
@@ -1517,9 +1655,15 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
         elif not "\n".join(sections["Review Holds"][1]).strip():
             findings.append(Finding(path, sections["Review Holds"][0], "review-holds",
                                     "'## Review Holds' must say what needs human approval"))
+    auto_apply = data.get("mode") == "auto_apply"
+    if auto_apply:
+        findings += _auto_apply_claim_findings(path, sections)
+    findings += _html_comment_findings(path, body, body_line, "error")
     if "Operations" in sections:
+        check_targets = vault_root is not None and not is_examples_root(vault_root)
         findings += _check_operations(
-            path, *sections["Operations"], schema, config, vault_root, raw_hits
+            path, *sections["Operations"], schema, config, vault_root, raw_hits,
+            auto_apply=auto_apply, check_targets=check_targets,
         )
     return findings
 
@@ -1616,6 +1760,21 @@ def is_examples_root(root) -> bool:
             and _vault_path_state(root, dirs[0] + "/proposals") == "dir")
 
 
+def has_standard_folders(root) -> bool:
+    """True for a full vault: one with _meta/, _index/, templates/ or a canonical folder."""
+    return any(_vault_path_state(root, name) == "dir"
+               for name in ("_meta", "_index", "templates") + CANONICAL_FOLDERS)
+
+
+def _missing_config(root, config: dict | None) -> tuple[dict | None, list[Finding]]:
+    """A full vault without a config fails closed; examples and loose files do not."""
+    if config is None and root is not None and has_standard_folders(root):
+        return _fail_closed(), [Finding(CONFIG_PATH, 1, "config-missing",
+                                        "a vault needs _meta/publisher-config.json; nothing is"
+                                        " writable without it")]
+    return config, []
+
+
 def _fail_closed() -> dict:
     """The config used when the real one cannot be trusted: nothing is writable."""
     return {"writable_roots": [], "deny": []}
@@ -1676,7 +1835,9 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         long_lines = _long_line_findings(CONFIG_PATH, text)
         if long_lines:
             return _fail_closed(), long_lines
-        config = json.loads(text)
+        config = _strict_json_loads(text)
+    except StrictJSONError as e:
+        return _fail_closed(), [Finding(CONFIG_PATH, 1, "config-json", f"invalid JSON: {e}")]
     except json.JSONDecodeError as e:
         return _fail_closed(), [Finding(
             CONFIG_PATH, e.lineno, "config-json",
@@ -1806,7 +1967,7 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
 
 
 def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | None,
-                        schemas: dict) -> list[Finding]:
+                        schemas: dict, events: dict | None = None) -> list[Finding]:
     """Everything under intake/ is looked at: notes, proposals, admin Markdown,
     placeholders, and misplaced files (which are checked as intake notes)."""
     name = sub[-1]
@@ -1826,6 +1987,13 @@ def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | Non
     if tuple(sub) in _INTAKE_ADMIN:
         return _long_line_findings(rel, text) + _privacy_findings(rel, text)
     if len(sub) == 1:
+        if events is not None:
+            try:
+                data, _, _ = parse_frontmatter(text)
+            except FrontmatterError:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("event_id"), str):
+                events.setdefault(data["event_id"], []).append(rel)
         return validate_intake_file(rel, text, schemas["intake"])
     if len(sub) == 2 and sub[0] == "proposals":
         return validate_proposal_file(rel, text, schemas["proposal"], config, root)
@@ -1835,10 +2003,10 @@ def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | Non
 
 
 def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None,
-                      schemas: dict, examples: bool) -> list[Finding]:
+                      schemas: dict, examples: bool, events: dict | None = None) -> list[Finding]:
     parts = rel.split("/")
     if _is_intake(parts[0]):
-        return _check_intake_entry(root, rel, parts[1:], config, schemas)
+        return _check_intake_entry(root, rel, parts[1:], config, schemas, events)
     if examples or not rel.endswith(".md"):
         return []  # attachments outside intake/ are ignored
     text, problems = _read_text_nofollow(rel, rel, os.fspath(root))
@@ -1881,7 +2049,10 @@ def validate_vault(root) -> list[Finding]:
     """Validate a vault (or an examples root holding only intake/). Paths are vault-relative."""
     root = Path(root)
     config, findings = load_config(root)
+    config, missing = _missing_config(root, config)
+    findings += missing
     schemas = {"intake": load_schema("intake"), "proposal": load_schema("proposal")}
+    events: dict[str, list[str]] = {}
     walk = _walk_vault(root)
     findings = [f for f in findings if not (f.rule == "symlink" and f.path in walk.links)]
     findings += walk.findings
@@ -1898,10 +2069,16 @@ def validate_vault(root) -> list[Finding]:
     file_set, examples = set(walk.files), is_examples_root(root)
     for rel in walk.files:
         try:
-            findings += _check_vault_file(root, rel, file_set, config, schemas, examples)
+            findings += _check_vault_file(root, rel, file_set, config, schemas, examples,
+                                          events)
         except Exception as e:  # noqa: BLE001 - one bad file must not abort the run
             findings.append(Finding(rel, 1, "file-error",
                                     f"unexpected {type(e).__name__} while checking this file"))
+    for paths in events.values():
+        for rel in paths:
+            findings += [Finding(rel, 1, "duplicate-event-id",
+                                 f"event_id is also used by {other}")
+                         for other in sorted(set(paths)) if other != rel]
     return sort_findings(findings)
 
 
@@ -1996,6 +2173,8 @@ def validate_single_file(path) -> list[Finding]:
     if is_intake:
         return validate_intake_file(given, text, load_schema("intake"))
     config, findings = load_config(root) if root else (None, [])
+    config, missing = _missing_config(root, config)
+    findings += missing
     # Show config paths the way vault runs do: relative to the root as the user wrote it.
     shown_root = os.path.normpath(os.path.join(os.path.dirname(os.path.normpath(given)),
                                                os.pardir, os.pardir))

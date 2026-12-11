@@ -161,6 +161,7 @@ class CliSymlinkTests(TempDirCase):
 class IntakeLayoutTests(TempDirCase):
     def test_non_markdown_files_under_intake(self):
         build(self.vault, {"intake/dump.txt": "raw log\n", "intake/proposals/x.json": "{}",
+                           "_meta/publisher-config.json": '{"writable_roots": []}',
                            "intake/.gitkeep": "", "intake/proposals/.gitkeep": "",
                            "projects/diagram.png": b"\x89PNG"})
         found = [(f.path, f.rule, f.severity) for f in validate_vault(self.vault)]

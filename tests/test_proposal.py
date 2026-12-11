@@ -17,6 +17,8 @@ CONFIG = json.loads(
     (ROOT / "vault-template" / "_meta" / "publisher-config.json").read_text(encoding="utf-8")
 )
 SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+# sha256 of the fixture intake note the fixture proposals cite
+SOURCE_SHA = "a0e786eff19b2bff4324c64fb3b908b32cd688183183f777bbe2db8f93d3c634"
 OP_PATH = '"path": "projects/example-acme-website.md"'
 
 
@@ -47,7 +49,7 @@ class ProposalTests(unittest.TestCase):
             "proposal-schema", "invalid-datetime"
         })
         self.assertEqual(
-            rules(VALID.replace(f"source_sha256: {SHA}", "source_sha256: abc123")),
+            rules(VALID.replace(f"source_sha256: {SOURCE_SHA}", "source_sha256: abc123")),
             {"proposal-schema"},
         )
         self.assertEqual(
@@ -66,15 +68,19 @@ class ProposalTests(unittest.TestCase):
                                .replace("11111111-3b4d-4c5e-8f60-7a8b9c0d1e2f", other)),
                          {"source-event-mismatch"})
         with tempfile.TemporaryDirectory() as vault:
+            target = Path(vault, "projects", "example-acme-website.md")
+            target.parent.mkdir()
+            target.write_text("test", encoding="utf-8")  # hashes to the fixture's SHA
             findings = run(VALID, vault_root=vault)
             self.assertEqual([(f.rule, f.severity) for f in findings], [(
                 "source-event-missing", "warning"
             )])
-            intake = Path(
-                vault, "intake", "2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md"
-            )
+            name = "2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md"
+            intake = Path(vault, "intake", name)
             intake.parent.mkdir()
             intake.write_text("x", encoding="utf-8")
+            self.assertEqual(rules(VALID, vault_root=vault), {"source-hash-mismatch"})
+            intake.write_bytes((FIX.parent / "intake" / name).read_bytes())
             self.assertEqual(run(VALID, vault_root=vault), [])
 
     def test_op_paths(self):
@@ -95,7 +101,9 @@ class ProposalTests(unittest.TestCase):
             with self.subTest(target=target):
                 text = VALID.replace(OP_PATH, json.dumps({"path": target})[1:-1])
                 self.assertEqual(rules(text), expected)
-        self.assertEqual(rules(VALID.replace(OP_PATH, '"path": "intake/x.md"'), config=None), set())
+        # Reserved targets are refused even without a config.
+        self.assertEqual(rules(VALID.replace(OP_PATH, '"path": "intake/x.md"'), config=None),
+                         {"op-denied"})
 
     def test_operations_block(self):
         name = "2026-01-17-two-json-blocks.md"

@@ -79,6 +79,11 @@ def ops_json(field, json_value):
     return '{"operations": [\n  ' + (op % json_value) + "\n]}"
 
 
+def as_review_hold(text):
+    return text.replace("mode: auto_apply", "mode: review_hold").replace(
+        "## Operations", "## Review Holds\n\nRewrites existing text.\n\n## Operations")
+
+
 def with_ops(block):
     return PROPOSAL[:JSON_START] + block + PROPOSAL[JSON_END:]
 
@@ -145,8 +150,10 @@ class DecodedJsonPrivacyTests(unittest.TestCase):
         self.assertEqual(rules(PROPOSAL), set())
         for field in ("content", "new_text", "text"):
             with self.subTest(field=field):
-                self.assertEqual(rules(with_ops(ops_json(field, "Launch\\nwaits\\ton QA"))),
-                                 set())
+                text = with_ops(ops_json(field, "Launch\\nwaits\\ton QA"))
+                if field == "new_text":  # replace_once is never auto-applied
+                    text = as_review_hold(text)
+                self.assertEqual(rules(text), set())
         sample = ROOT / "examples" / "vault-sample"
         self.assertEqual(bv.validate_vault(sample), [])
 

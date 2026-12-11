@@ -162,7 +162,8 @@ class RobustnessTests(unittest.TestCase):
             return real(path, text, schema)
 
         with tempfile.TemporaryDirectory() as root:
-            build(root, {"intake/" + INTAKE_NAME: INTAKE, "intake/" + other: INTAKE,
+            build(root, {"intake/" + INTAKE_NAME: INTAKE,
+                         "intake/" + other: INTAKE.replace("0f8c1e2a", "1f8c1e2a"),
                          "intake/proposals/.gitkeep": ""})
             with mock.patch.object(bv, "validate_intake_file", side_effect=flaky):
                 found = validate_vault(root)

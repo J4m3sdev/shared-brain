@@ -70,6 +70,7 @@ class SymlinkTests(unittest.TestCase):
 
     def test_vault_walk_reports_and_does_not_follow(self):
         build(self.vault, {"intake/" + INTAKE_NAME: INTAKE, "intake/proposals/.gitkeep": "",
+                           "_meta/publisher-config.json": json.dumps(CONFIG),
                            "projects/real.md": "---\ntitle: R\ndate: 2026-01-05\ntype: project\n"
                                                "category: projects\n---\n"})
         os.symlink(self.outside / "secret.md", self.vault / "projects" / "link.md")
@@ -111,6 +112,9 @@ class SymlinkTests(unittest.TestCase):
         os.symlink(self.outside / "secret.md", self.vault / "projects" / "example-acme-website.md")
         self.assertIn("op-symlink", proposal_rules(PROPOSAL, vault_root=self.vault))
         os.remove(self.vault / "projects" / "example-acme-website.md")
+        self.assertEqual(proposal_rules(PROPOSAL, vault_root=self.vault), {"target-missing"})
+        # "test" hashes to the fixture's expected_sha256, so a real target passes.
+        (self.vault / "projects" / "example-acme-website.md").write_text("test", "utf-8")
         self.assertEqual(proposal_rules(PROPOSAL, vault_root=self.vault), set())
 
 

@@ -1,3 +1,5 @@
+import hashlib
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +29,14 @@ BASE = {
     "intake/proposals/.gitkeep": "",
     "Current State.md": "| Workstream |\n| --- |\n| [[projects/alpha\\|Alpha]] |\n",
 }
+
+BASE["_meta/publisher-config.json"] = (
+    ROOT / "vault-template/_meta/publisher-config.json"
+).read_text(encoding="utf-8")
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def build(root, files):
@@ -89,10 +99,17 @@ class VaultTests(VaultTestCase):
 
     def test_intake_and_proposals(self):
         intake = (FIX / "intake" / INTAKE_NAME).read_text(encoding="utf-8")
+        intake += "\n[[not-a-note]]\n"
         proposal = (FIX / "proposals" / PROPOSAL_NAME).read_text(encoding="utf-8")
-        self.assertEqual(self.check({f"intake/{INTAKE_NAME}": intake + "\n[[not-a-note]]\n",
+        target = "projects/example-acme-website.md"
+        # Point the proposal's hashes at the files this vault really has.
+        proposal = re.sub(r"source_sha256: [0-9a-f]{64}",
+                          "source_sha256: " + sha256(intake), proposal)
+        proposal = re.sub(r'"expected_sha256": "[0-9a-f]{64}"',
+                          '"expected_sha256": "' + sha256(NOTE) + '"', proposal)
+        self.assertEqual(self.check({f"intake/{INTAKE_NAME}": intake, target: NOTE,
                                      f"intake/proposals/{PROPOSAL_NAME}": proposal}), [])
-        found = self.check({f"intake/proposals/{PROPOSAL_NAME}": proposal})
+        found = self.check({f"intake/proposals/{PROPOSAL_NAME}": proposal, target: NOTE})
         self.assertEqual([(r, s) for _, _, r, s in found], [("source-event-missing", "warning")])
         # A misplaced Markdown file is reported and also checked as an intake note.
         found = {(r, s) for _, _, r, s in self.check({"intake/stray/x.md": "x"})}

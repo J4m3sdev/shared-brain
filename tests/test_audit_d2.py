@@ -2,6 +2,7 @@
 file system type errors."""
 
 import contextlib
+import hashlib
 import io
 import os
 import tempfile
@@ -11,7 +12,15 @@ from pathlib import Path
 import _util  # noqa: F401
 import brain_validate as bv
 from brain_validate import load_config, validate_single_file, validate_vault
-from test_audit_c1 import INTAKE, INTAKE_NAME, PROPOSAL, PROPOSAL_NAME, build, with_ops
+from test_audit_c1 import (
+    INTAKE,
+    INTAKE_NAME,
+    PROPOSAL,
+    PROPOSAL_NAME,
+    SHA,
+    build,
+    with_ops,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = (ROOT / "vault-template/_meta/publisher-config.json").read_text(encoding="utf-8")
@@ -20,12 +29,17 @@ POSIX_USER = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0
 NEEDS_PERMISSIONS = unittest.skipUnless(POSIX_USER, "needs POSIX permissions and a non-root user")
 
 
+PROJECT = ("---\ntitle: x\ndate: 2026-01-15\ntype: project\ncategory: projects\n---\n\n"
+           "## Sources and history\n")
+# The fixture proposal with expected_sha256 pointing at PROJECT, so a full vault passes.
+LIVE_PROPOSAL = PROPOSAL.replace(SHA, hashlib.sha256(PROJECT.encode("utf-8")).hexdigest())
+
+
 def base_files():
     return {"_meta/publisher-config.json": CONFIG,
             "intake/" + INTAKE_NAME: INTAKE,
-            "intake/proposals/" + PROPOSAL_NAME: PROPOSAL,
-            "projects/example-acme-website.md": "---\ntitle: x\ndate: 2026-01-15\n"
-            "type: project\ncategory: projects\n---\n\n## Sources and history\n"}
+            "intake/proposals/" + PROPOSAL_NAME: LIVE_PROPOSAL,
+            "projects/example-acme-website.md": PROJECT}
 
 
 def run_main(*argv):

@@ -34,6 +34,8 @@ PROPOSAL_NAME = "2026-01-15-acme-website-status.md"
 PROPOSAL = (FIX / "proposals" / PROPOSAL_NAME).read_text(encoding="utf-8")
 CONFIG = (ROOT / "vault-template/_meta/publisher-config.json").read_text(encoding="utf-8")
 SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+# sha256 of the fixture intake note the fixture proposals cite
+SOURCE_SHA = "a0e786eff19b2bff4324c64fb3b908b32cd688183183f777bbe2db8f93d3c634"
 MARKER = "zqxmarker"
 
 
@@ -177,7 +179,7 @@ def marker_vault(root):
                 .replace("created_at: \"2026-01-15T10:00:00+00:00\"",
                          "created_at: \"" + MARKER + "\"")
                 .replace("proposal_id: acme-website-status", "proposal_id: " + MARKER)
-                .replace("source_sha256: " + SHA, "source_sha256: " + MARKER)
+                .replace("source_sha256: " + SOURCE_SHA, "source_sha256: " + MARKER)
                 .replace("| verified_direct |", "| " + MARKER + " |")
                 .replace("## Operations", "## " + MARKER + "\n\nx\n\n## " + MARKER
                          + "\n\n## Operations"))
