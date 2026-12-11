@@ -436,6 +436,23 @@ _AT = "@"
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _HEX4 = r"[0-9a-f]{1,4}"
 _HEX4_RUN = _HEX4 + r"(?::" + _HEX4 + r"){0,6}"
+# Four-part numbers right after these whole words are versions, not addresses
+# ("ver" followed by a four-part number is exempt; "server" followed by one is not).
+_NOT_AFTER_VERSION_WORD = "".join(
+    r"(?<!(?<![A-Za-z])(?i:" + word + r"))"
+    for word in ("v", "version ", "release ", "build ", "ver ", "rev ")
+)
+# A two-group compressed form ("x::y") only counts when the first group looks like a
+# real prefix (2xxx, 3xxx, fcxx to ffxx), so dead::beef, a::b and 1::2 are not addresses.
+_IPV6_PREFIX = r"(?:[23][0-9a-f]{3}|f[c-f][0-9a-f]{2})"
+_IPV6_FORMS = "|".join([
+    _HEX4 + r"(?::" + _HEX4 + r"){7}",  # full form
+    _HEX4 + r"(?::" + _HEX4 + r"){1,6}::(?:" + _HEX4 + r"(?::" + _HEX4 + r"){0,5})?",
+    _HEX4 + r"::" + _HEX4 + r"(?::" + _HEX4 + r"){1,5}",  # one group left, 2+ right
+    _IPV6_PREFIX + r"::" + _HEX4,  # fe80::1 style
+    r"::" + _HEX4 + r"(?::" + _HEX4 + r"){1,6}",  # ::-prefixed with 2+ groups
+    r"::1",
+])
 _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = (
     r"(?:" + _TAILNET + r"|localdomain|local|lan|internal|intranet|corp|home" + _DOT + r"arpa)"
@@ -467,7 +484,7 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv4-address",
         re.compile(
-            r"(?<![0-9.])(?<![Vv])(?<![Vv]ersion )" + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
+            r"(?<![0-9.])" + _NOT_AFTER_VERSION_WORD + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
             + r"(?![0-9]|" + _DOT + r"[0-9])"
         ),
         "IPv4 address literal",
@@ -475,11 +492,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv6-address",
         re.compile(
-            r"(?<![0-9a-z:])(?:" + _HEX4 + r"(?::" + _HEX4 + r"){7}|"
-            + _HEX4_RUN + r"::(?:" + _HEX4_RUN + r")?|::1)(?![0-9a-z:])",
+            r"(?<![0-9a-z:])(?:" + _IPV6_FORMS + r")(?![0-9a-z:])",
             re.IGNORECASE,
         ),
-        "IPv6 address literal (full, compressed, or the ::1 loopback)",
+        "IPv6 address literal (full, compressed with 2+ groups, or the ::1 loopback)",
     ),
     PrivacyPattern(
         "mac-address",
@@ -607,9 +623,15 @@ CLAIMS_COLUMNS = (
     "claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition"
 )
 VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)")
+# A backtick fence's info string cannot contain a backtick (CommonMark), so
+# "```inline``` text" is not a fence.
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([^`\s]*)")
 # Any indentation: used to forbid code in intake and to skip links in code.
-_ANY_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([^`\s]*)")
+# For intake bodies a tilde fence must be a tilde run plus at most one word, so a
+# "~~~ section break ~~~" line is prose.
+_ANY_FENCE_RE = re.compile(
+    r"^\s*(`{3,}(?=[^`]*$)|~{3,}(?=[ \t]*[^\s~]*[ \t]*$))\s*([^`\s]*)"
+)
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])\s")
 REQUIRED_CLAIM_CELLS = ("claim", "source", "disposition")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
@@ -741,11 +763,11 @@ def _table_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
 
 
-def _privacy_findings(path: str, text: str) -> list[Finding]:
+def _privacy_findings(path: str, text: str, hits=None) -> list[Finding]:
     return [
         Finding(path, ln, f"privacy-{name}",
                 f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault")
-        for ln, name in scan_privacy(text)
+        for ln, name in (scan_privacy(text) if hits is None else hits)
     ]
 
 
@@ -847,6 +869,33 @@ def _in_writable_root(path_key: str, entry: str) -> bool:
     return path_key == entry
 
 
+_WINDOWS_RESERVED_RE = re.compile(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])")
+_FORBIDDEN_PATH_CHARS = set('?*"<>|')
+MAX_SEGMENT_BYTES = 255
+MAX_PATH_BYTES = 1024
+
+
+def _byte_len(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))  # never raises on lone surrogates
+
+
+def _path_length_problem(rel: str) -> str | None:
+    if _byte_len(rel) > MAX_PATH_BYTES:
+        return f"is longer than {MAX_PATH_BYTES} bytes"
+    if any(_byte_len(part) > MAX_SEGMENT_BYTES for part in rel.split("/")):
+        return f"has a segment longer than {MAX_SEGMENT_BYTES} bytes"
+    return None
+
+
+def _bad_path_char(c: str) -> bool:
+    category = unicodedata.category(c)
+    return (
+        ord(c) < 32 or ord(c) == 127
+        or category in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        or (category == "Zs" and c != " ")
+    )
+
+
 def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]]:
     norm = op_path.replace("\\", "/")
     parts = norm.split("/")
@@ -857,11 +906,22 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
     if any(part in ("", ".") for part in parts):
         return [("op-path", "must not contain empty or '.' segments")]
     problems = []
-    if any(ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) in ("Cc", "Cf")
-           for c in op_path):
-        problems.append(("op-path", "must not contain control, bidi or other format characters"))
+    if any(_bad_path_char(c) for c in op_path):
+        problems.append((
+            "op-path",
+            "must not contain control, format, surrogate, line-separator or non-ASCII space"
+            " characters",
+        ))
     if ":" in norm:
         problems.append(("op-path", "must not contain ':'"))
+    forbidden = sorted(_FORBIDDEN_PATH_CHARS & set(norm))
+    if forbidden:
+        problems.append(("op-path", f"must not contain {' '.join(forbidden)}"))
+    if any(_WINDOWS_RESERVED_RE.fullmatch(part.split(".", 1)[0]) for part in parts):
+        problems.append(("op-path", "must not use a Windows reserved name such as CON or LPT1"))
+    length_problem = _path_length_problem(norm)
+    if length_problem:
+        problems.append(("op-path", length_problem))
     if any(part != part.rstrip(" .") for part in parts):
         problems.append(("op-path", "segments must not end with a space or a dot"))
     if any(part.startswith(".") for part in parts):
@@ -907,25 +967,36 @@ def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
 
 
 def _vault_path_state(root, rel: str) -> str:
-    """'symlink', 'missing', 'file' or 'other' for a vault-relative path, checking each
-    component without following symlinks."""
-    current = Path(root)
-    for part in rel.split("/"):
-        current = current / part
-        if current.is_symlink():
-            return "symlink"
-        if not os.path.lexists(current):
-            return "missing"
-    return "file" if current.is_file() else "other"
+    """'symlink', 'missing', 'file', 'other' or 'error' for a vault-relative path,
+    checking each component without following symlinks.
+
+    'error' means the operating system refused the lookup (for example a name that
+    is too long, or one it cannot encode); it never raises."""
+    if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
+        return "error"
+    try:
+        current = Path(root)
+        for part in rel.split("/"):
+            current = current / part
+            if current.is_symlink():
+                return "symlink"
+            if not os.path.lexists(current):
+                return "missing"
+        return "file" if current.is_file() else "other"
+    except (OSError, ValueError):
+        return "error"
 
 
 def _op_symlink_problem(vault_root, rel: str) -> str | None:
-    if _vault_path_state(vault_root, rel) == "symlink":
+    state = _vault_path_state(vault_root, rel)
+    if state == "error":
+        return "could not be checked safely on this file system"
+    if state == "symlink":
         return "passes through a symlink"
     try:
         target = (Path(vault_root) / rel).resolve()
         inside = target.is_relative_to(Path(vault_root).resolve())
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         inside = False
     return None if inside else "resolves outside the vault"
 
@@ -980,8 +1051,29 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
     return findings
 
 
+def _decoded_privacy_findings(path: str, open_line: int, body: list[str], ops: list,
+                              raw_hits) -> list[Finding]:
+    """Scan every decoded JSON string in the operations, so escapes such as \\n, \\t
+    or \\u0040 cannot hide a secret. Patterns the raw scan already found inside this
+    block are not reported twice."""
+    block_end = open_line + len(body) + 1
+    raw_names = {name for line, name in raw_hits if open_line <= line <= block_end}
+    decoded: set[str] = set()
+    for op in ops:
+        if isinstance(op, dict):
+            for value in op.values():
+                if isinstance(value, str):
+                    decoded.update(name for _, name in scan_privacy(value))
+    return [
+        Finding(path, open_line, f"privacy-{name}",
+                f"possible {_PRIVACY_BY_NAME[name].description} in a decoded operations"
+                " string; never put this in the vault")
+        for name in sorted(decoded - raw_names)
+    ]
+
+
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
-                      config: dict | None, vault_root=None) -> list[Finding]:
+                      config: dict | None, vault_root=None, raw_hits=()) -> list[Finding]:
     findings = []
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
@@ -1018,7 +1110,9 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     errors = validate_schema(data, {"$ref": "#/$defs/operations"}, defs=schema.get("$defs", {}))
     findings += [Finding(path, open_line, "operations-schema", error) for error in errors]
     ops = data.get("operations") if isinstance(data, dict) else None
-    for i, op in enumerate(ops if isinstance(ops, list) else []):
+    ops = ops if isinstance(ops, list) else []
+    findings += _decoded_privacy_findings(path, open_line, body, ops, raw_hits)
+    for i, op in enumerate(ops):
         if not (isinstance(op, dict) and isinstance(op.get("path"), str)):
             continue
         problems = _op_path_problems(op["path"], config)
@@ -1050,7 +1144,8 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
         findings.append(Finding(
             path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
         ))
-    findings += _privacy_findings(path, text)
+    raw_hits = scan_privacy(text)
+    findings += _privacy_findings(path, text, raw_hits)
 
     data, body, body_line = _parse_or_report(path, text, findings)
     if data is None:
@@ -1093,8 +1188,23 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
                 "source-event-mismatch",
                 f"source_events[{i}].event_id does not match the uuid in its intake_path",
             ))
-        state = _vault_path_state(vault_root, intake_path) if vault_root is not None else "file"
-        if state == "symlink":
+        state, length_problem = "file", _path_length_problem(intake_path)
+        if length_problem:
+            state = "error"
+        elif vault_root is not None:
+            if name_match and intake_path == "intake/" + name_match.group(0):
+                state = _vault_path_state(vault_root, intake_path)
+            else:
+                state = "file"  # the schema already reports a malformed intake_path
+        if state == "error":
+            findings.append(Finding(
+                path,
+                events_line,
+                "source-event-path",
+                f"source_events[{i}].intake_path "
+                f"{length_problem or 'could not be checked safely'}",
+            ))
+        elif state == "symlink":
             findings.append(Finding(
                 path,
                 events_line,
@@ -1132,7 +1242,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
                                     "'## Review Holds' must say what needs human approval"))
     if "Operations" in sections:
         findings += _check_operations(
-            path, *sections["Operations"], schema, config, vault_root
+            path, *sections["Operations"], schema, config, vault_root, raw_hits
         )
     return findings
 
