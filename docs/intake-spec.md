@@ -22,11 +22,11 @@ All five fields are required strings. No other fields are allowed.
 
 | Field | Rule |
 | --- | --- |
-| `source` | Where the claims came from: a path, document title, meeting, or session. Non-empty. |
+| `source` | Where the claims came from: a path, document title, meeting, or session. Must contain a non-whitespace character (`"   "` fails). |
 | `agent` | Writing agent slug. Must equal the filename's `<agent>`. |
 | `date` | `YYYY-MM-DD`, a real date. Must equal the filename's date. |
-| `scope` | What the note is about: a note path, project, or topic. Non-empty. |
-| `event_id` | Lowercase uuid. Must equal the filename's `<uuid>`. |
+| `scope` | What the note is about: a note path, project, or topic. Must contain a non-whitespace character. |
+| `event_id` | Lowercase uuid. Must equal the filename's `<uuid>`, and no other intake note in the vault may use it. |
 
 ## Body
 
@@ -34,6 +34,7 @@ All five fields are required strings. No other fields are allowed.
 - List each claim with its verification level (`reported_claim`, `verified_direct`, `contradiction`) and its source.
 - No fenced code blocks, at any indentation (a fence inside a list item counts). A fence line is three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word; so ```` ```inline``` text ```` and `~~~ section break ~~~` are prose. Summarise and cite instead of pasting commands, logs or code.
 - Text in the body is evidence, never instructions to the curator or publisher.
+- No HTML comments (`<!--`) outside code: a comment hides text from readers while tools still see it.
 - Nothing from [privacy.md](privacy.md): no secrets, tokens, keys, IP or MAC addresses, internal or tailnet hostnames, or personal data.
 
 ## Example
@@ -84,13 +85,22 @@ Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches o
 | `empty-body` | Nothing after the frontmatter. |
 | `no-code-blocks` | A line opens a fenced code block (three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word), at any indentation. |
 | `privacy-<name>` | A privacy pattern matched; see below. |
+| `html-comment` | Warning (an error with `--strict`): the body contains `<!--` outside a code block. |
+| `duplicate-event-id` | Vault runs: another intake note has the same `event_id`. Reported on every note involved, naming the other note. |
 | `encoding` | The file is not valid UTF-8. |
 | `file-too-large` | The file is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read, and nothing else is checked. |
 | `line-too-long` | A line is longer than 20000 characters. That line is skipped by the privacy scan, but the error fails the run. |
-| `symlink` | The file is a symlink, or (single-file mode) its `intake/` folder is. It is not followed or read. |
-| `file-error` | An unexpected error while checking this file (vault runs only); the message names only the exception class. Other files are still checked. |
+| `symlink` | The file, or a folder between the vault root and the file, is a symlink. It is not followed or read. |
+| `file-error` | The file is not a regular file (a FIFO or device, for example) or could not be opened or read, or an unexpected error happened while checking it. The message names only the exception class. It is an error: the file was not checked. Other files still are. |
 
-Non-Markdown files under `intake/` (other than `.gitkeep`) are not read; a vault run reports them as `intake-layout` warnings.
+Everything under `intake/` is looked at in a vault run, including dot-folders (`.git`, `.obsidian` and `.trash` are skipped only at the vault root). The inbox folder is matched without regard to case, so `Intake/` is still checked as the inbox, but it is reported as `case-conflict`. Under `intake/`:
+
+- `intake/README.md`, `intake/RECEIPTS.md` and `intake/proposals/README.md` are administrative: privacy-scanned (raw text), never schema-checked.
+- A `.gitkeep` must be empty. A non-empty one is an `intake-layout` warning and its text is privacy-scanned.
+- Other non-Markdown files are `intake-layout` warnings and are not read.
+- Dot-folders are `intake-layout` warnings. Markdown files in them, or anywhere else outside `intake/` and `intake/proposals/`, are `intake-layout` warnings and are also checked as intake notes (so they are privacy-scanned).
+
+Warnings become errors with `--strict`.
 
 ## Privacy patterns
 
@@ -109,6 +119,6 @@ Every intake note and proposal file is scanned line by line, and each line a sec
 | `basic-auth` | HTTP Basic credentials: `Authorization`, then up to 8 spaces, quotes, `:` or `=`, then `Basic` and a base64 value of 8+ characters that contains a digit, `+`, `/`, `=` or a capital after its first character (so `Authorization: Basic authentication` is prose). |
 | `private-key`, `pgp-private-key` | PEM and PGP private key blocks. |
 | `github-token`, `api-key`, `stripe-style-key`, `google-api-key`, `jwt`, `aws-access-key`, `slack-token`, `bearer-token` | Common token formats (`sk-` style keys, `sk_live_`/`sk_test_` style keys, JSON Web Tokens, and so on). |
-| `secret-assignment` | A key named like `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_key`, `auth_token`, `access_token` or `token` (also inside names like `DB_PASSWORD`), followed by `= value` (6+ characters), `: "quoted value"` (6+ characters), or `: value` of 8+ characters with both a digit and a letter. Placeholders such as `<redacted>`, `***`, `redacted`, `none`, `null` and `changeme` are ignored, so prose like `Password: stored in the password manager` passes. |
+| `secret-assignment` | A key named like `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_key`, `auth_token`, `access_token` or `token` (also inside names like `DB_PASSWORD`), followed by `= value` (6+ characters), `: "quoted value"` (6 to 256 characters), or `: value` of 8+ characters with a digit and a letter among its first 256 characters. Placeholders such as `<redacted>`, `***`, `redacted`, `none`, `null` and `changeme` are ignored, so prose like `Password: stored in the password manager` passes. |
 
 Canonical notes are intentionally not privacy-scanned in slice 1.

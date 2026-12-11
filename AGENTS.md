@@ -11,6 +11,8 @@ python3 -m unittest discover -s tests                         # run tests
 ruff check .                                                  # lint, if ruff is installed (CI runs it)
 ```
 
+Bare `python3 -m unittest` discovers no tests in this layout.
+
 ## Rules
 
 - Python 3.10+ standard library only. No third-party packages, no build step, no network access in tools or tests.

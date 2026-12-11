@@ -44,7 +44,7 @@ The publisher is a small script and the **only** writer of canonical notes and i
 - `auto_apply` operation kinds (`create_file`, `append_under_heading`): additive changes backed by verified claims.
 - `review_hold` operation kinds (`replace_once`), plus anything matching `review_hold_conditions` (a contradiction, an unverified claim, a delete, rename, status change, or a rewrite of `Current State.md`). These wait until a human approves.
 
-Proposal operations may only target files inside the configured `writable_roots` and never `intake/`, `_meta/`, `.obsidian/`, the root instruction files, or anything else on the `deny` list. Separately, the publisher itself writes exactly one generated file in `intake/`: `intake/RECEIPTS.md` (listed under `publisher_generated`).
+Proposal operations may only target files inside the configured `writable_roots` and never `intake/`, `_meta/`, `.obsidian/`, the root instruction files and `Dashboard.md` (reserved even without a config), or anything else on the `deny` list. Separately, the publisher itself writes exactly one generated file in `intake/`: `intake/RECEIPTS.md` (listed under `publisher_generated`).
 
 ## Receipts
 
@@ -56,6 +56,6 @@ The vault is just files, so any file sync works. The recommended transport is **
 
 ## Status of the pieces
 
-What exists today (slice 1): the vault template, these docs, the intake and proposal formats with JSON Schemas, a synthetic example set, and `tools/brain_validate.py`. The validator checks intake notes, proposals and vault notes, and privacy-scans every intake note and proposal file (patterns in `tools/brain_validate.py`). Canonical notes are intentionally not privacy-scanned in slice 1.
+What exists today (slice 1): the vault template, these docs, the intake and proposal formats with JSON Schemas, a synthetic example set, and `tools/brain_validate.py`. The validator checks intake notes, proposals and vault notes, and privacy-scans every intake note and proposal file, including decoded frontmatter and operation strings (patterns in `tools/brain_validate.py`). It also checks each proposal's sources against the intake files' hashes and its operations against the real targets. Canonical notes are intentionally not privacy-scanned in slice 1.
 
 Still planned and not built: the agent skill, the curator, the publisher, a standalone repo-wide privacy lint, and the sync guides. Where these docs describe the curator or publisher, they describe the design those slices will implement.
