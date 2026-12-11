@@ -85,7 +85,7 @@ Every `path` must be vault-relative (no leading `/`, no drive letter), with no `
 - a segment that ends with a space or a dot, starts with `.` (no dot-files or dot-folders), or is a Windows reserved name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, any case, with or without an extension);
 - a segment longer than 255 UTF-8 bytes, or more than 1024 bytes in total.
 
-Some targets are reserved and always rejected as `op-denied`, with or without a config and whatever the config says: `intake/` and everything below it, `_meta/`, `.obsidian/`, `AGENTS.md`, `CLAUDE.md`, `START HERE.md`, `README.md` and `Dashboard.md`. Matching ignores case and uses the path after `\` becomes `/` and `..` and `.` segments are collapsed. A config's `deny` list can add to this list, never remove from it.
+Some targets are reserved and always rejected as `op-denied`, with or without a config and whatever the config says: `intake/` and everything below it, `_meta/`, `.obsidian/`, `AGENTS.md`, `CLAUDE.md`, `START HERE.md`, `README.md` and `Dashboard.md`. Agent instruction files are reserved at any depth, even inside a writable folder (`projects/x/AGENTS.md`): any path whose last part is `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `copilot-instructions.md`, `.windsurfrules` and `CONVENTIONS.md`, because a host may later load such a file as instructions. Matching ignores case and uses the path after `\` becomes `/` and `..` and `.` segments are collapsed. A config's `deny` list can add to these, never remove from them.
 
 When the vault has `_meta/publisher-config.json`:
 
@@ -127,7 +127,7 @@ When the vault root is known, a path that passes through a symlink, resolves out
 | `operations-json` | The block is not valid JSON (reported at the failing line), is too deeply nested to parse, or is not strict JSON: a duplicate member name or `NaN`/`Infinity` (reported at the ```` ```json ```` line). |
 | `operations-schema` | The JSON fails `$defs.operations`. |
 | `op-path` | Breaks any of the path rules above (absolute, `..`, empty or `.` segment, forbidden character, trailing space or dot, dot-file or dot-folder, Windows reserved name, or too long), or (vault root known) has a parent that exists but is not a folder. |
-| `op-denied` | Path is a reserved target or matches the config `deny` list. |
+| `op-denied` | Path is a reserved target, an agent instruction file at any depth, or matches the config `deny` list. |
 | `op-not-writable` | Path is not a file below a writable folder or an exact writable file, or names a writable folder itself. |
 | `op-symlink` | With a known vault root: the path passes through a symlink, resolves outside the vault, or could not be checked safely. |
 | `op-target-not-file` | With a known vault root: the target exists but is a folder or special file. |
@@ -161,11 +161,11 @@ When you run the validator on a whole vault, it also checks the folder itself an
 | `file-error` | A file is not a regular file, could not be opened or read, or an unexpected error happened while checking it. The message names only the exception class; the rest of the vault is still checked. |
 | `duplicate-event-id` | Two intake notes share an `event_id`; see [intake-spec.md](intake-spec.md#rule-ids). |
 
-A folder that contains only `intake/` (with `intake/proposals/`) is treated as an examples folder, and only its intake notes and proposals are checked.
+An examples folder is explicit: its root holds a regular (not symlinked) `.brain-examples` marker file and nothing else but a regular `intake/` folder, an optional regular `README.md` and the skipped `.git/`, `.obsidian/` and `.trash/`. Any symlink or any other file or folder at the root (`Current State.md`, `AGENTS.md`, `projects/`, ...) makes it a real vault that gets every check, marker or not. In an examples folder only the intake notes and proposals are checked: no `config-missing`, no writable-root and no live-target checks.
 
 ## Examples
 
-`examples/vault-sample/` uses that layout. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/`, `vault-template/` and `schemas/` so the hashes hold on every OS. The tests also check that each operation's `expected_sha256` matches the current `vault-template/projects/example-acme-website.md`.
+`examples/vault-sample/` uses that layout and carries the `.brain-examples` marker. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/`, `vault-template/` and `schemas/` so the hashes hold on every OS. The tests also check that each operation's `expected_sha256` matches the current `vault-template/projects/example-acme-website.md`.
 
 ## Command line
 

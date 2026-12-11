@@ -53,7 +53,9 @@ Proposal statuses: `pending`, `applied`, `held`, `rejected`.
    are `replace_once`, so they are always held.
 7. **Never target reserved paths**: `intake/` and below, `_meta/`, `.obsidian/`, `AGENTS.md`,
    `CLAUDE.md`, `START HERE.md`, `README.md`, `Dashboard.md`, or anything on the config's
-   `deny` list. Targets must be inside the config's `writable_roots`.
+   `deny` list, nor an agent instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
+   `SKILL.md` and the like) in any folder. Targets must be inside the config's
+   `writable_roots`.
 8. **Stale hash.** If a target changed after you hashed it (`expected-hash-mismatch`),
    re-read the target, rebuild the operation on the new bytes and re-propose. Never overwrite
    or force an edit.

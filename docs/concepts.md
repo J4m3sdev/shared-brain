@@ -44,7 +44,7 @@ The publisher is a small script and the **only** writer of canonical notes and i
 - `auto_apply` operation kinds (`create_file`, `append_under_heading`): additive changes backed by verified claims.
 - `review_hold` operation kinds (`replace_once`), plus anything matching `review_hold_conditions` (a contradiction, an unverified claim, a delete, rename, status change, or a rewrite of `Current State.md`). These wait until a human approves.
 
-Proposal operations may only target files inside the configured `writable_roots` and never `intake/`, `_meta/`, `.obsidian/`, the root instruction files and `Dashboard.md` (reserved even without a config), or anything else on the `deny` list. Separately, the publisher itself writes exactly one generated file in `intake/`: `intake/RECEIPTS.md` (listed under `publisher_generated`).
+Proposal operations may only target files inside the configured `writable_roots` and never `intake/`, `_meta/`, `.obsidian/`, the root instruction files and `Dashboard.md`, or an agent instruction file such as `AGENTS.md` in any folder (reserved even without a config), or anything else on the `deny` list. Separately, the publisher itself writes exactly one generated file in `intake/`: `intake/RECEIPTS.md` (listed under `publisher_generated`).
 
 ## Receipts
 

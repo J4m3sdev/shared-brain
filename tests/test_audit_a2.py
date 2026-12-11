@@ -97,7 +97,7 @@ class SymlinkTests(unittest.TestCase):
 
     def test_source_event_symlink(self):
         build(self.outside, {INTAKE_NAME: INTAKE})
-        build(self.vault, {"intake/proposals/" + PROPOSAL_NAME: PROPOSAL})
+        build(self.vault, {"intake/proposals/" + PROPOSAL_NAME: PROPOSAL, ".brain-examples": ""})
         os.symlink(self.outside / INTAKE_NAME, self.vault / "intake" / INTAKE_NAME)
         found = {(f.path, f.rule) for f in validate_vault(self.vault)}
         self.assertEqual(found, {("intake/" + INTAKE_NAME, "symlink"),

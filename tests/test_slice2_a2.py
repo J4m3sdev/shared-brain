@@ -84,8 +84,8 @@ class MissingConfigTests(unittest.TestCase):
             self.assertIn("config-missing", {f.rule for f in found})
 
     def test_examples_folder_needs_no_config(self):
-        self.assertEqual(findings({"intake/" + INTAKE_NAME: INTAKE}, dirs=["intake/proposals"]),
-                         [])
+        self.assertEqual(findings({"intake/" + INTAKE_NAME: INTAKE, ".brain-examples": ""},
+                                  dirs=["intake/proposals"]), [])
         self.assertEqual(validate_vault(SAMPLE), [])
 
 

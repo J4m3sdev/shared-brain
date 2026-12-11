@@ -55,7 +55,7 @@ event_id: 0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f
 - Sam owns confirming the fix on staging. (reported_claim, Alex in team chat)
 ```
 
-More complete examples, with proposals built from them, are in `examples/vault-sample/intake/`.
+More complete examples, with proposals built from them, are in `examples/vault-sample/intake/`. That folder carries a `.brain-examples` marker, which is what makes the validator treat it as an examples folder (see [proposal-spec.md](proposal-spec.md#examples)); without the marker, or with anything else at its root, a folder is a real vault.
 
 ## Creating a note with brain_new_intake.py
 

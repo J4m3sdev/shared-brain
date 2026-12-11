@@ -232,6 +232,7 @@ class SizeLimitTests(unittest.TestCase):
 
         with self.temp_vault({"intake/" + INTAKE_NAME: "x" * (3 * MAX_FILE_BYTES)}) as root:
             os.mkdir(os.path.join(root, "intake", "proposals"))  # an examples folder
+            Path(root, ".brain-examples").write_text("", encoding="utf-8")
             bv.os.read = counting_read
             try:
                 rules = [f.rule for f in validate_vault(root)]

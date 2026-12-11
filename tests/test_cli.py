@@ -62,7 +62,8 @@ class CliTests(unittest.TestCase):
         self.assertIn("3 error(s), 0 warning(s)", err)
 
     def test_warnings_only_with_strict(self):
-        examples = {"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL}
+        examples = {"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL,
+                    ".brain-examples": ""}
         with vault_with(examples, config=False) as root:
             code, out, _ = run(root)
             self.assertEqual(code, 0)

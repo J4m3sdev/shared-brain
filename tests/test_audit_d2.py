@@ -185,7 +185,7 @@ class IntakeWalkTests(unittest.TestCase):
 
     def test_case_insensitive_intake(self):
         with vault({"Intake/" + INTAKE_NAME: INTAKE + "\nmail " + EMAIL + "\n",
-                    "Intake/proposals/.gitkeep": ""}) as root:
+                    "Intake/proposals/.gitkeep": "", ".brain-examples": ""}) as root:
             found = keyed(validate_vault(root))
             self.assertIn(("Intake", "case-conflict", "error"), found)
             self.assertIn(("Intake/" + INTAKE_NAME, "privacy-email-address", "error"), found)

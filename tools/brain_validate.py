@@ -1310,6 +1310,10 @@ def _bad_path_char(c: str) -> bool:
 # only add to this. Folder entries cover everything below them. Matching ignores case.
 RESERVED_TARGETS = ("intake/", "_meta/", ".obsidian/", "AGENTS.md", "CLAUDE.md",
                     "START HERE.md", "README.md", "Dashboard.md")
+# Agent instruction files are denied at any depth (projects/x/AGENTS.md too): a host
+# may later load an applied proposal's file as instructions.
+INSTRUCTION_FILES = ("agents.md", "claude.md", "gemini.md", "skill.md", ".cursorrules",
+                     "copilot-instructions.md", ".windsurfrules", "conventions.md")
 
 
 def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
@@ -1317,6 +1321,8 @@ def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
     deny = tuple(config.get("deny", [])) if config else ()
     if any(_path_under(key, entry) for entry in RESERVED_TARGETS + deny):
         return [("op-denied", "targets a reserved or denied path")]
+    if key.rsplit("/", 1)[-1] in INSTRUCTION_FILES:
+        return [("op-denied", "targets an agent instruction file")]
     return []
 
 
@@ -1872,16 +1878,34 @@ def _walk_vault(root) -> VaultWalk:
     return walk
 
 
+EXAMPLES_MARKER = ".brain-examples"
+
+
 def is_examples_root(root) -> bool:
-    """True for a folder holding only intake/ (with intake/proposals/), like an examples set."""
+    """True only for an explicit examples folder: a regular EXAMPLES_MARKER file at the
+    root and nothing else there but a regular intake/ folder, an optional regular
+    README.md and the skipped folders (.git, .obsidian, .trash). Any symlink or any
+    other entry means a real vault, which gets every check. Never raises."""
+    seen = set()
     try:
         with os.scandir(root) as it:
-            dirs = [e.name for e in it
-                    if e.is_dir(follow_symlinks=False) and e.name not in _SKIP_DIRS]
+            for e in it:
+                if e.is_symlink():
+                    return False
+                if e.is_dir(follow_symlinks=False):
+                    if e.name in _SKIP_DIRS:
+                        continue
+                    if not _is_intake(e.name) or "intake" in seen:
+                        return False
+                    seen.add("intake")
+                elif e.is_file(follow_symlinks=False) and e.name in (EXAMPLES_MARKER,
+                                                                     "README.md"):
+                    seen.add(e.name)
+                else:
+                    return False
     except OSError:
         return False
-    return (len(dirs) == 1 and _is_intake(dirs[0])
-            and _vault_path_state(root, dirs[0] + "/proposals") == "dir")
+    return {"intake", EXAMPLES_MARKER} <= seen
 
 
 def _missing_config(root, config: dict | None) -> tuple[dict | None, list[Finding]]:

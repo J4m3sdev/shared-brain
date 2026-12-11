@@ -137,7 +137,7 @@ class StatusTests(unittest.TestCase):
 
     def test_status_gate_ignores_examples_folders(self):
         with tempfile.TemporaryDirectory() as root:
-            build(root, {"intake/" + INTAKE_NAME: INTAKE,
+            build(root, {"intake/" + INTAKE_NAME: INTAKE, ".brain-examples": "",
                          "intake/proposals/" + PROPOSAL_NAME: live(PROPOSAL, "x")})
             self.assertEqual(validate_vault(root), [])
 

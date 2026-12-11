@@ -153,9 +153,11 @@ class CliSymlinkTests(TempDirCase):
         os.symlink(self.tmp / "real" / "proposals", self.vault / "intake" / "proposals")
         self.assertFalse(is_examples_root(self.vault))
         examples = self.tmp / "examples"
-        build(examples, {"intake/proposals/.gitkeep": ""})
-        os.symlink(self.tmp / "real" / "notes", examples / "notes")
+        build(examples, {"intake/proposals/.gitkeep": "", ".brain-examples": ""})
         self.assertTrue(is_examples_root(examples))
+        # Reversed in the PR #2 fix round: any symlink at the root means a real vault.
+        os.symlink(self.tmp / "real" / "notes", examples / "notes")
+        self.assertFalse(is_examples_root(examples))
 
 
 class IntakeLayoutTests(TempDirCase):
