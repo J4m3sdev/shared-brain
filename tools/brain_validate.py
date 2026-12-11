@@ -753,15 +753,19 @@ CLAIMS_COLUMNS = (
     "claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition"
 )
 VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
-# A backtick fence's info string cannot contain a backtick (CommonMark), so
-# "```inline``` text" is not a fence.
+# The one fence recognizer (CommonMark): an opening or closing fence is indented 0-3
+# spaces. A backtick fence's info string cannot contain a backtick, so
+# "```inline``` text" is not a fence. A closing fence is a run of the opening
+# character at least as long as the opener, followed only by spaces or tabs.
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([^`\s]*)")
-# Any indentation: used to forbid code in intake and to skip links in code.
-# For intake bodies a tilde fence must be a tilde run plus at most one word, so a
+_CLOSING_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+# Not a code decision: the intake ban on code also refuses fence-like lines at any
+# indentation. A tilde line must be a tilde run plus at most one word, so a
 # "~~~ section break ~~~" line is prose.
-_ANY_FENCE_RE = re.compile(
+_FENCE_LIKE_RE = re.compile(
     r"^\s*(`{3,}(?=[^`]*$)|~{3,}(?=[ \t]*[^\s~]*[ \t]*$))\s*([^`\s]*)"
 )
+_HTML_BLOCK_RE = re.compile(r"<[A-Za-z/!?]")
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])\s")
 REQUIRED_CLAIM_CELLS = ("claim", "source", "disposition")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
@@ -830,37 +834,62 @@ def _schema_findings(path: str, errors: list[str], key_lines: dict, rule: str) -
     return out
 
 
-def _is_closing_fence(line: str, fence: str) -> bool:
-    s = line.strip()
-    return bool(s) and set(s) == {fence[0]} and len(s) >= len(fence)
+def _fence_ranges(lines: list[str]) -> list[tuple[int, int | None]]:
+    """(open_index, close_index or None if never closed) per fenced code block.
+
+    Every check that decides what is code goes through this, so they all agree."""
+    ranges: list[tuple[int, int | None]] = []
+    fence, start = None, 0
+    for i, line in enumerate(lines):
+        if fence is None:
+            m = _FENCE_RE.match(line)
+            if m:
+                fence, start = m.group(1), i
+            continue
+        m = _CLOSING_FENCE_RE.match(line)
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            ranges.append((start, i))
+            fence = None
+    if fence is not None:
+        ranges.append((start, None))
+    return ranges
 
 
-def _fenced_blocks(
-    lines: list[str], offset: int = 1, any_indent: bool = False
-) -> list[tuple[int, str, list[str], bool]]:
+def _fence_flags(lines: list[str]) -> list[bool]:
+    """True for each line of a fenced code block, fences included."""
+    flags = [False] * len(lines)
+    for start, end in _fence_ranges(lines):
+        stop = len(lines) if end is None else end + 1
+        flags[start:stop] = [True] * (stop - start)
+    return flags
+
+
+def _fenced_blocks(lines: list[str], offset: int = 1) -> list[tuple[int, str, list[str], bool]]:
     """Return (open_line, info, content_lines, closed) per fenced block.
 
-    offset is the 1-based line number of lines[0]. With any_indent, fences
-    indented by 4+ spaces (for example inside list items) count too.
-    """
-    fence_re = _ANY_FENCE_RE if any_indent else _FENCE_RE
-    blocks, i = [], 0
-    while i < len(lines):
-        m = fence_re.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        start, fence, content, closed = i, m.group(1), [], False
-        i += 1
-        while i < len(lines):
-            if _is_closing_fence(lines[i], fence):
-                closed = True
-                break
-            content.append(lines[i])
-            i += 1
-        blocks.append((start + offset, m.group(2).lower(), content, closed))
-        i += 1
+    offset is the 1-based line number of lines[0]."""
+    blocks = []
+    for start, end in _fence_ranges(lines):
+        info = _FENCE_RE.match(lines[start]).group(2).lower()
+        content = lines[start + 1:len(lines) if end is None else end]
+        blocks.append((start + offset, info, content, end is not None))
     return blocks
+
+
+def _fence_like_lines(lines: list[str]) -> list[int]:
+    """1-based lines that open something fence-like at any indentation (intake ban)."""
+    found, fence = [], None
+    for i, line in enumerate(lines, 1):
+        s = line.strip()
+        if fence is not None:
+            if s and set(s) == {fence[0]} and len(s) >= len(fence):
+                fence = None
+            continue
+        m = _FENCE_LIKE_RE.match(line)
+        if m:
+            found.append(i)
+            fence = m.group(1)
+    return found
 
 
 def _sections(lines: list[str], offset: int) -> tuple[
@@ -872,10 +901,11 @@ def _sections(lines: list[str], offset: int) -> tuple[
     """
     sections: dict[str, tuple[int, list[str]]] = {}
     duplicates: list[tuple[int, str]] = []
-    current = fence = None
+    current = None
+    in_fence = _fence_flags(lines)
     for i, line in enumerate(lines):
         ln = i + offset
-        if fence is None and not _FENCE_RE.match(line) and re.match(r"^#{1,2} ", line):
+        if not in_fence[i] and re.match(r"^#{1,2} ", line):
             current = None
             if line.startswith("## "):
                 title = line[3:].strip().rstrip("#").strip()
@@ -885,12 +915,6 @@ def _sections(lines: list[str], offset: int) -> tuple[
                     sections[title] = (ln, [])
                     current = title
             continue
-        if fence is None:
-            m = _FENCE_RE.match(line)
-            if m:
-                fence = m.group(1)
-        elif _is_closing_fence(line, fence):
-            fence = None
         if current is not None:
             sections[current][1].append(line)
     return sections, duplicates
@@ -905,17 +929,34 @@ def _table_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
 
 
-def _html_comment_findings(path: str, body: str, body_line: int,
-                           severity: str) -> list[Finding]:
-    """'<!--' outside code in a note body: a comment can hide headings or an operations
-    block from a reader while text tools still see them."""
+def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[Finding]:
+    """Raw HTML outside code in a note body. A line starting with '<' plus a letter,
+    '/', '!' or '?' (a comment, <style>, <script>, <details>, ...) opens an HTML block
+    that can hide headings, claims or an operations block from a reader while text
+    tools still see them; so can an inline '<!--'. One finding per line.
+
+    `Code spans` are masked first. A span may continue on the next line of a
+    paragraph, so after a line with an unmatched backtick run the rest of that
+    paragraph is checked unmasked."""
     lines = body.split("\n")
-    return [
-        Finding(path, body_line + i, "html-comment",
-                "HTML comments are not allowed here; write the text plainly", severity)
-        for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True))
-        if not is_code and "<!--" in line
-    ]
+    findings: list[Finding] = []
+    trust_spans = True
+    for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True)):
+        if is_code or not line.strip():
+            trust_spans = True
+            continue
+        masked = _mask_inline_code(line) if trust_spans else line
+        trust_spans = trust_spans and "`" not in masked
+        stripped = line.lstrip()
+        if _HTML_BLOCK_RE.match(stripped) and not stripped.startswith("<!--"):
+            findings.append(Finding(path, body_line + i, "html-block",
+                                    "raw HTML blocks are not allowed here; write the text"
+                                    " plainly", severity))
+        elif "<!--" in masked:
+            findings.append(Finding(path, body_line + i, "html-comment",
+                                    "HTML comments are not allowed here; write the text"
+                                    " plainly", severity))
+    return findings
 
 
 def _privacy_findings(path: str, text: str, hits=None) -> list[Finding]:
@@ -1108,7 +1149,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
 
     raw_hits = scan_privacy(text)
     findings += _privacy_findings(path, text, raw_hits)
-    for open_line, _, _, _ in _fenced_blocks(lines, any_indent=True):
+    for open_line in _fence_like_lines(lines):
         findings.append(Finding(
             path,
             open_line,
@@ -1148,7 +1189,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
         findings.append(Finding(
             path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
         ))
-    findings += _html_comment_findings(path, body, body_line, "warning")
+    findings += _html_findings(path, body, body_line, "warning")
     return findings
 
 
@@ -1262,17 +1303,10 @@ def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
     The table ends at the first line that is not a table row (a blank line, usually).
     """
     rows: list[tuple[int, str]] = []
-    fence = None
-    for k, line in enumerate(content):
-        if fence is not None:
-            if _is_closing_fence(line, fence):
-                fence = None
-            continue
-        m = _FENCE_RE.match(line)
-        if m:
+    for k, (line, in_fence) in enumerate(zip(content, _fence_flags(content), strict=True)):
+        if in_fence:
             if rows:
                 break
-            fence = m.group(1)
             continue
         if line.strip().startswith("|"):
             rows.append((heading_line + 1 + k, line.strip()))
@@ -1658,9 +1692,12 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     auto_apply = data.get("mode") == "auto_apply"
     if auto_apply:
         findings += _auto_apply_claim_findings(path, sections)
-    findings += _html_comment_findings(path, body, body_line, "error")
+    findings += _html_findings(path, body, body_line, "error")
     if "Operations" in sections:
-        check_targets = vault_root is not None and not is_examples_root(vault_root)
+        # Live-target checks describe the vault before the edit, so they only apply
+        # while the proposal still waits to be applied.
+        check_targets = (vault_root is not None and not is_examples_root(vault_root)
+                         and data.get("status") in ("pending", "held"))
         findings += _check_operations(
             path, *sections["Operations"], schema, config, vault_root, raw_hits,
             auto_apply=auto_apply, check_targets=check_targets,
@@ -1896,20 +1933,13 @@ def _mask_inline_code(line: str) -> str:
 
 
 def _code_lines(lines: list[str]) -> list[bool]:
-    """Flag lines that are code: fenced blocks at any indentation, and indented
+    """Flag lines that are code: fenced blocks (see _fence_ranges), and indented
     (4+ spaces) code blocks that start after a blank line outside a list."""
     flags: list[bool] = []
-    fence = None
     prev_blank, in_list, in_indented = True, False, False
-    for line in lines:
-        if fence is not None:
-            flags.append(True)
-            if _is_closing_fence(line, fence):
-                fence = None
-            continue
-        m = _ANY_FENCE_RE.match(line)
-        if m:
-            fence, in_indented, prev_blank = m.group(1), False, False
+    for line, in_fence in zip(lines, _fence_flags(lines), strict=True):
+        if in_fence:
+            in_indented, prev_blank = False, False
             flags.append(True)
             continue
         if not line.strip():

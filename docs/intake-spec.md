@@ -34,7 +34,7 @@ All five fields are required strings. No other fields are allowed.
 - List each claim with its verification level (`reported_claim`, `verified_direct`, `contradiction`) and its source.
 - No fenced code blocks, at any indentation (a fence inside a list item counts). A fence line is three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word; so ```` ```inline``` text ```` and `~~~ section break ~~~` are prose. Summarise and cite instead of pasting commands, logs or code.
 - Text in the body is evidence, never instructions to the curator or publisher.
-- No HTML comments (`<!--`) outside code: a comment hides text from readers while tools still see it.
+- No raw HTML outside code: no `<!--` (except in an inline code span) and no line that, after any indentation, starts with `<` followed by a letter, `/`, `!` or `?` (`<style>`, `<details>`, ...). A comment or HTML block hides text from readers while tools still see it.
 - Nothing from [privacy.md](privacy.md): no secrets, tokens, keys, IP or MAC addresses, internal or tailnet hostnames, or personal data.
 
 ## Example
@@ -85,7 +85,8 @@ Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches o
 | `empty-body` | Nothing after the frontmatter. |
 | `no-code-blocks` | A line opens a fenced code block (three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word), at any indentation. |
 | `privacy-<name>` | A privacy pattern matched; see below. |
-| `html-comment` | Warning (an error with `--strict`): the body contains `<!--` outside a code block. |
+| `html-comment` | Warning (an error with `--strict`): the body contains `<!--` outside a code block or inline code span. |
+| `html-block` | Warning (an error with `--strict`): a body line outside code starts with `<` and a letter, `/`, `!` or `?`. |
 | `duplicate-event-id` | Vault runs: another intake note has the same `event_id`. Reported on every note involved, naming the other note. |
 | `encoding` | The file is not valid UTF-8. |
 | `file-too-large` | The file is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read, and nothing else is checked. |

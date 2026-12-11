@@ -192,11 +192,13 @@ class CodeDetectionTests(unittest.TestCase):
                 self.assertEqual([f.rule for f in found], ["no-code-blocks"])
 
     def test_links_in_code_are_skipped(self):
+        # Reversed in slice 2: a fence indented 4+ spaces is not a fence (one CommonMark
+        # recognizer for every check), so [[gone1]] in list content is checked.
         text = "\n".join([
             "- item",  # 1
             "",
-            "    ```",  # 3 indented fence
-            "    [[gone1]]",
+            "    ```",  # 3 not a fence: indented 4 spaces
+            "    [[gone1]]",  # 4
             "    ```",
             "",
             "A paragraph.",  # 7
@@ -210,7 +212,7 @@ class CodeDetectionTests(unittest.TestCase):
             "`` a ` [[gone5]] `` is code",  # 15
         ])
         found = bv._link_findings("note.md", text, set())
-        self.assertEqual([f.line for f in found], [13, 14])
+        self.assertEqual([f.line for f in found], [4, 13, 14])
         self.assertFalse(any("gone" in f.message for f in found))
 
 
