@@ -37,6 +37,8 @@ Quote hash values in the frontmatter. A 64-character hash made only of digits wo
 
 ## Body sections
 
+Section headings are read as a CommonMark renderer reads ATX headings: `##` indented at most 3 spaces, then a space or tab and the title; an optional closing `#` sequence after a space is not part of the title (`## Operations ##` is `Operations`, `## Operations#` is not). A level 2 heading opens a section, a level 1 heading ends one. Headings a renderer could read differently from the validator are rejected (`setext-heading`, `ambiguous-heading`, below).
+
 ### `## Claims & Provenance` (required)
 
 A Markdown table with exactly these columns, in this order, and at least one row:
@@ -65,11 +67,14 @@ A fenced code block opens with a line of three or more backticks (no further bac
 - `obsidian-comment`: `%%` outside code. Obsidian hides everything between two `%%` marks, headings, claims and operations included.
 - `html-block`: outside fenced and indented code and inline code spans, `<` followed by a letter, `/`, `!` or `?` anywhere on a line, so `- <style>`, `> <div hidden>`, `1. <div>` and a mid-line `</style>` all count. A comment or raw HTML could hide a heading, the claims or an operations block from a human reader while tools still see them. CommonMark autolinks are allowed (`<https://www.example.test/a>`, `<scheme:...>` with a 2 to 32 character scheme and no spaces, `<` or `>`, and the email form, which the privacy scan rejects anyway, single-label domains such as `<local@host>` included). An email autolink must start with a letter or digit, so `<!--@x>`, `<?x@y>` or `</x@y>`, which a renderer reads as HTML at the start of a line, is HTML here too. A backtick after an odd number of backslashes is escaped and does not open a code span. Put any other angle-bracket text in backticks.
 - `ambiguous-fence`: outside recognized fences, a line that after its indentation and any blockquote (`>`) or list (`-`, `*`, `+`, `1.`, `1)`) markers starts like a fence (three or more backticks with no further backtick on the line, or three or more tildes). This covers fences indented 4+ spaces, for example inside a list item, and fences in blockquotes, which a renderer may show as code while the validator reads them as text.
+- `setext-heading`: a line of only `=` or `-` (indented at most 3 spaces) under a text line, outside code. A renderer shows the text line as a heading, which could start or end a section the validator does not see. Use `#` headings.
+- `ambiguous-heading`: a level 1 or 2 `#` heading after a blockquote or list marker (`> ## Operations`, `- ## Claims & Provenance`). A renderer shows it as a heading inside the container; the validator does not take it as a section.
+- Inline code is masked only where backticks really form a code span: a backtick inside a link destination (`[x](a`b)`) does not open one, and in a line with `|` each table cell is masked on its own, so a span cannot hide markup across cells. Where it is unclear, the markup counts.
 - In `## Claims & Provenance`, see `claims-table`; in `## Operations`, see `operations-block` below.
 
 ### `## Operations` (required)
 
-Exactly one fenced block, tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), and no other fenced block or indented code in the section, including indented code inside a list item (any line indented 6+ columns after a blank line while a list may be open is reported; prose is fine), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected, and so is nesting deeper than 64 arrays or objects (checked before parsing, so the result is the same on every Python version).
+Exactly one fenced block, tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), and no other fenced block or indented code in the section, including indented code inside a list item or blockquote (any line indented 6+ columns after a blank line while a list may be open, or a list or quote marker followed by 5+ spaces or a tab, is reported; prose is fine), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected, and so is nesting deeper than 64 arrays or objects (checked before parsing, so the result is the same on every Python version).
 
 | `op` | Fields | Notes |
 | --- | --- | --- |
@@ -110,7 +115,7 @@ When the vault root is known, a path that passes through a symlink, resolves out
 | `frontmatter` | Missing frontmatter or syntax outside the supported subset. |
 | `proposal-schema` | Frontmatter fails `schemas/proposal.schema.json`. |
 | `filename-mismatch` | `proposal_id` differs from the filename. |
-| `source-event-mismatch` | An `event_id` differs from the uuid in its `intake_path`, or (vault root known) from the `event_id` in the cited intake note's frontmatter. |
+| `source-event-mismatch` | An `event_id` differs from the uuid in its `intake_path`, or (vault root known) the cited intake note's frontmatter does not parse, has no string `event_id`, or has a different one. |
 | `source-event-missing` | Warning: the `intake_path` file is not in the vault. |
 | `source-hash-mismatch` | Vault root known: the cited intake file's bytes do not hash to `source_sha256`. The message names only the event index. |
 | `source-event-path` | An `intake_path` is longer than 1024 bytes, has a segment over 255 bytes, or could not be checked or read safely on the file system. |
@@ -125,6 +130,8 @@ When the vault root is known, a path that passes through a symlink, resolves out
 | `obsidian-comment` | The body contains `%%` (an Obsidian comment marker) outside a code block or inline code span. |
 | `html-block` | Outside code and inline code spans, a body line holds `<` and a letter, `/`, `!` or `?` anywhere (autolinks excepted; a line with `<!--` is reported as `html-comment`). |
 | `ambiguous-fence` | A fence-shaped line that is not a recognized fence: indented 4+ spaces, after a list or blockquote marker, or indented 1 to 3 spaces while a list may be open. |
+| `setext-heading` | A Setext heading (a text line underlined with `=` or `-`) outside code. |
+| `ambiguous-heading` | A level 1 or 2 `#` heading after a list or blockquote marker. |
 | `operations-block` | Not exactly one `json` block, another fenced block or indented code in the section, or an unclosed fence. |
 | `operations-json` | The block is not valid JSON (reported at the failing line), is nested deeper than 64 levels, or is not strict JSON: a duplicate member name or `NaN`/`Infinity` (reported at the ```` ```json ```` line). |
 | `operations-schema` | The JSON fails `$defs.operations`. |

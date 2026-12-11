@@ -246,7 +246,7 @@ class PinnedRootTests(unittest.TestCase):
         real_open, real_scandir = os.open, os.scandir
 
         def spy_open(path, flags, *args, **kwargs):
-            if kwargs.get("dir_fd") is None:
+            if kwargs.get("dir_fd") is None or path == "vault":
                 opened.append((os.fspath(path), flags))
             return real_open(path, flags, *args, **kwargs)
 
@@ -257,9 +257,9 @@ class PinnedRootTests(unittest.TestCase):
         with mock.patch.object(os, "open", spy_open), \
                 mock.patch.object(os, "scandir", spy_scandir):
             self.assertEqual(bv.validate_vault(self.root), [])
-        self.assertEqual(len(opened), 1, opened)
-        self.assertEqual(opened[0][0], self.root)
-        self.assertTrue(opened[0][1] & os.O_NOFOLLOW and opened[0][1] & os.O_DIRECTORY)
+        # The parent by name, then the root once, relative to it, with O_NOFOLLOW.
+        self.assertEqual([path for path, _ in opened], [self.base, "vault"], opened)
+        self.assertTrue(opened[1][1] & os.O_NOFOLLOW and opened[1][1] & os.O_DIRECTORY)
         self.assertTrue(listed and all(isinstance(p, int) for p in listed), listed)
 
     def test_root_swapped_for_symlink_midway_is_not_followed(self):

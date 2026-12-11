@@ -34,6 +34,17 @@ def git(cwd, *args, check=True):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=check)
 
 
+def checkout_index_mode(rel):
+    """The git index mode of rel in this checkout ("100755"), or None when git or a
+    work tree is not available (a source tarball, a container without git)."""
+    if GIT is None:
+        return None
+    done = git(ROOT, "ls-files", "-s", "--", rel, check=False)
+    if done.returncode != 0 or not done.stdout:
+        return None
+    return done.stdout.split()[0].decode("ascii")
+
+
 class LintCase(unittest.TestCase):
     def setUp(self):
         # Never let a surrounding git (a hook's GIT_DIR, the user's config) leak in.
@@ -334,6 +345,9 @@ class AllowListTests(LintCase):
 
 class RepoTests(unittest.TestCase):
     def test_this_checkout_is_clean(self):
+        # Without git the lint walks every file, so stray untracked files would count.
+        if checkout_index_mode("tools/brain_lint_privacy.py") is None:
+            self.skipTest("needs a git checkout to know which files are tracked")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = blp.main(["--root", str(ROOT)])
@@ -362,8 +376,13 @@ class RepoTests(unittest.TestCase):
         text = HOOK.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("#!/bin/sh\n"))
         self.assertIn("python3 tools/brain_lint_privacy.py --staged", text)
-        if os.name == "posix":
-            self.assertTrue(os.access(HOOK, os.X_OK))
+        # The mode git records is what a clone gets; os.access() would fail on a
+        # checkout under a noexec mount, so it is not used.
+        mode = checkout_index_mode("tools/pre-commit-hook.sh")
+        if mode is not None:
+            self.assertEqual(mode, "100755")
+        elif os.name == "posix":
+            self.assertTrue(HOOK.stat().st_mode & 0o111)
 
     def test_rules_are_documented(self):
         source = LINTER.read_text(encoding="utf-8")

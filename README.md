@@ -93,10 +93,11 @@ It writes `intake/YYYY-MM-DD-<uuid>-coder.md` only if the note passes every inta
 ```sh
 python3 tools/brain_publish.py --vault ~/my-brain --dry-run   # report, write nothing
 python3 tools/brain_publish.py --vault ~/my-brain              # apply what may be applied
-python3 tools/brain_publish.py --vault ~/my-brain --approve <proposal_id> --approved-by alex
+python3 tools/brain_publish.py --vault ~/my-brain --proposal intake/proposals/<file>.md \
+    --approve <proposal_id> --approved-by alex                # approve one held proposal
 ```
 
-The publisher processes every `pending` or `held` proposal in `intake/proposals/`. It applies the ones the config allows without a human, holds the rest until someone approves them with `--approve`, regenerates the touched `_index/` files, and appends one receipt per proposal to `_meta/publish-ledger.jsonl` (mirrored in `intake/RECEIPTS.md`). Each apply is checked by the validator before and after; any new finding rolls it back. It sets each proposal's `status:` line: `applied`, `held`, or `rejected` for a proposal that was stale, invalid, a duplicate or failed, so the curator proposes those events again. Exit code 0 means everything was applied, held or skipped; 1 means a proposal failed; 2 means a usage, config, lock or internal error. It needs a POSIX system (on Windows it refuses to run). Details: [docs/publisher.md](docs/publisher.md).
+The publisher processes every `pending` or `held` proposal in `intake/proposals/`. It applies the ones the config allows without a human, holds the rest until someone approves each one with `--proposal <file> --approve <proposal_id>` (the approval covers the bytes that were held; a changed proposal must be held again first), regenerates the touched `_index/` files, and appends one receipt per proposal to `_meta/publish-ledger.jsonl` (mirrored in `intake/RECEIPTS.md`). Each apply is checked by the validator before and after; any new finding rolls it back. It sets each proposal's `status:` line: `applied`, `held`, or `rejected` for a proposal that was stale, invalid, a duplicate or failed, so the curator proposes those events again. Exit code 0 means everything was applied, held or skipped; 1 means a proposal failed; 2 means a usage, config, lock, ledger or internal error, or a rollback that left a file for a human to check. It needs a POSIX system (on Windows it refuses to run). Details: [docs/publisher.md](docs/publisher.md).
 
 ## Privacy lint
 

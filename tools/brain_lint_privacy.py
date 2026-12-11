@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -57,15 +58,24 @@ class Report:
     scanned: int = 0
     skipped: Counter = field(default_factory=Counter)
     findings: list = field(default_factory=list)  # (path, line, rule)
-    errors: list = field(default_factory=list)  # (path, line, rule): the run was refused
+    errors: list = field(default_factory=list)  # (path, line, rule): exit 2
+    terms: list = field(default_factory=list)  # deny-list terms, for redacting paths
 
     @property
     def exit_code(self) -> int:
         return 2 if self.errors else 1 if self.findings else 0
 
+    def shown(self, path: str) -> str:
+        """A path for output; one that holds a deny-list term or matches a privacy
+        pattern is shown only as (redacted:<first 8 hex of its sha256>)."""
+        if path_hits(path, self.terms):
+            return "(redacted:" + hashlib.sha256(path.encode("utf-8", "surrogateescape")
+                                                 ).hexdigest()[:8] + ")"
+        return bv.safe_text(path, None)
+
     def to_dict(self) -> dict:
         def rows(items):
-            return [{"path": bv.safe_text(p, None), "line": ln, "rule": r}
+            return [{"path": self.shown(p), "line": ln, "rule": r}
                     for p, ln, r in sorted(items)]
         return {"ok": self.exit_code == 0, "exit_code": self.exit_code, "mode": self.mode,
                 "scanned": self.scanned,
@@ -105,6 +115,14 @@ def deny_hits(text: str, terms: list[str]) -> list[tuple[int, str]]:
             if any(term in line.casefold() for term in terms)]
 
 
+def path_hits(path: str, terms: list[str]) -> list[str]:
+    """Rules a file name itself breaks: privacy-<name> and deny-term."""
+    rules = sorted({"privacy-" + name for _, name in bv.scan_privacy(path)})
+    if any(term in path.casefold() for term in terms):
+        rules.append("deny-term")
+    return rules
+
+
 def scan_bytes(data: bytes, terms: list[str]) -> list[tuple[int, str]] | None:
     """Hits for one file's bytes, or None for a binary file (any NUL byte)."""
     if b"\0" in data:
@@ -139,6 +157,18 @@ def _split_z(out: bytes) -> list[str]:
     return [os.fsdecode(p) for p in out.split(b"\0") if p]
 
 
+def _staged_file(root: str, rel: str) -> bytes | None:
+    """The staged (index, stage 0) content of a regular file, or None when it is not in
+    the index as a regular file."""
+    index = _git(root, ["ls-files", "-s", "-z", "--", rel])
+    if not index:
+        return None
+    meta = os.fsdecode(index.split(b"\0")[0]).partition("\t")[0].split()
+    if len(meta) != 3 or not meta[0].startswith("100") or meta[2] != "0":
+        return None
+    return _git(root, ["cat-file", "blob", meta[1]])
+
+
 def git_tracked(root: str) -> list[str]:
     out = _git(root, ["ls-files", "-z"])
     if out is None:
@@ -149,7 +179,7 @@ def git_tracked(root: str) -> list[str]:
 def staged_blobs(root: str, report: Report):
     """Yield (path, data) for each added, copied, modified or renamed staged file. A
     staged symlink or submodule is skipped; a blob over MAX_BYTES is never read."""
-    names = _git(root, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"])
+    names = _git(root, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT"])
     index = _git(root, ["ls-files", "-s", "-z"])
     if names is None or index is None:
         raise Usage("git-failed")
@@ -215,8 +245,13 @@ def _skip_file(name: str) -> bool:
 
 def walk(top: str, report: Report):
     """Yield the paths below top (relative to it, with "/"), skipping SKIP_DIRS and
-    SKIP_DIR_GLOBS folders. Symlinked folders are counted as skipped, not entered."""
-    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+    SKIP_DIR_GLOBS folders. Symlinked folders are counted as skipped, not entered. A
+    folder that cannot be listed is a walk-failed error (exit 2), never skipped quietly."""
+    def failed(error: OSError) -> None:
+        where = os.path.relpath(error.filename or top, top).replace(os.sep, "/")
+        report.errors.append((where, 0, "walk-failed"))
+
+    for dirpath, dirnames, filenames in os.walk(top, onerror=failed, followlinks=False):
         keep = []
         for name in sorted(dirnames):
             if _skip_dir(name):
@@ -250,8 +285,13 @@ def read_file(rel: str, root) -> tuple[bytes | None, str | None]:
 # --------------------------------------------------------------------------
 
 def _inside(path: str, root: str) -> str | None:
-    """path relative to root with "/" separators, or None when it is outside root."""
-    rel = os.path.relpath(os.path.abspath(path), root)
+    """path relative to root with "/" separators, or None when it is outside root. The
+    folder part is resolved (root is too), so a path reached through a symlinked folder
+    is still known to be inside; the last component is not, so a symlink is seen."""
+    absolute = os.path.abspath(path)
+    real = os.path.join(os.path.realpath(os.path.dirname(absolute)),
+                        os.path.basename(absolute))
+    rel = os.path.relpath(real, root)
     if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
         return None
     return rel.replace(os.sep, "/")
@@ -292,10 +332,17 @@ def load_deny(path: str, explicit: bool, root: str, tracked: list[str] | None,
     return terms
 
 
-def load_allow(root, report: Report) -> dict[tuple[str, str], tuple[int, int]]:
-    """{(path, rule): (count, line)} from ALLOW_FILE. Each entry is
-    `<path> <privacy-rule> <count>  # reason`; a reason is required."""
-    data, problem = bv._read_nofollow(ALLOW_FILE, root)
+def load_allow(root, report: Report, staged: bool = False
+               ) -> dict[tuple[str, str], tuple[int, int]]:
+    """{(path, rule): (count, line)} from ALLOW_FILE: the working-tree copy, or with
+    staged the copy in the index (so an unstaged edit cannot allow a staged hit). Each
+    entry is `<path> <privacy-rule> <count>  # reason`; a reason is required."""
+    if staged:
+        data, problem = _staged_file(root.path, ALLOW_FILE), None
+        if data is None:
+            return {}
+    else:
+        data, problem = bv._read_nofollow(ALLOW_FILE, root)
     if problem in ("FileNotFoundError", "NotADirectoryError"):
         return {}
     try:
@@ -358,13 +405,15 @@ def lint(args) -> Report:
     deny_path = args.deny_file if explicit else os.path.join(root, DENY_FILE)
     deny_real = os.path.realpath(deny_path)
     terms = load_deny(deny_path, explicit, root, tracked, report)
+    report.terms = terms
     with bv.VaultRoot(root) as vroot:
-        allow = load_allow(vroot, report)
+        allow = load_allow(vroot, report, staged=args.staged)
         if report.errors:
             return report
         results: dict[str, list] = {}
 
         def scan(path: str, data: bytes | None, problem: str | None) -> None:
+            report.findings.extend((path, 0, rule) for rule in path_hits(path, terms))
             if problem == "unreadable":
                 report.findings.append((path, 0, "unreadable"))
                 return
@@ -489,12 +538,15 @@ def _main(argv) -> int:
         bv._emit(json.dumps(report.to_dict(), sort_keys=True), sys.stdout)
     else:
         for path, ln, rule in sorted(report.findings):
-            bv._emit(f"{bv.safe_text(path)}:{ln}: [{rule}]", sys.stdout)
+            bv._emit(f"{report.shown(path)}:{ln}: [{rule}]", sys.stdout)
         for path, ln, rule in sorted(report.errors):
-            bv._emit(f"{bv.safe_text(path)}:{ln}: [{rule}]", sys.stderr)
+            bv._emit(f"{report.shown(path)}:{ln}: [{rule}]", sys.stderr)
     skipped = sum(report.skipped.values())
-    if report.errors:
+    if report.errors and not report.scanned:
         summary = "refused, nothing scanned"
+    elif report.errors:
+        summary = (f"{len(report.findings)} finding(s) and {len(report.errors)} error(s);"
+                   f" scanned {report.scanned} file(s) ({report.mode}), skipped {skipped}")
     else:
         summary = (f"{len(report.findings)} finding(s); scanned {report.scanned} file(s)"
                    f" ({report.mode}), skipped {skipped}")

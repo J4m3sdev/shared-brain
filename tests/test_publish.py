@@ -310,7 +310,8 @@ class HoldTests(Vault):
         lines = len(self.ledger())
         self.assertEqual(self.results()[1], {})  # still held: nothing new recorded
         self.assertEqual(len(self.ledger()), lines)
-        code, results, _ = self.results("--approve", "acme-resume", "--approved-by", "alex")
+        code, results, _ = self.results("--proposal", rel, "--approve", "acme-resume",
+                                        "--approved-by", "alex")
         self.assertEqual(code, 0)
         self.assertEqual(results[rel]["status"], "applied")
         self.assertEqual(results[rel]["approved_by"], "alex")
@@ -340,8 +341,7 @@ class ApplyFailedTests(Vault):
                 pid = "acme-replace-" + name
                 rel = self.proposal(pid, [dict(REPLACE, old_text=old)], mode="review_hold")
                 before = snapshot(self.vault)
-                code, results, _ = self.results("--proposal", rel, "--approve", pid,
-                                                "--approved-by", "alex")
+                code, results, _ = self.results("--proposal", rel)  # fails before any hold
                 self.assertEqual(code, 1)
                 self.assertEqual(results[rel]["status"], "apply_failed")
                 self.assertEqual(results[rel]["findings"], [{"rule": "old-text-count", "op": 0}])
@@ -484,8 +484,8 @@ class LedgerTests(Vault):
         self.assertEqual([r["status"] for r in self.ledger()], ["stale_hash", "applied"])
         for record in self.ledger():
             self.assertEqual(set(record) - {"approved_by"},
-                             {"ts", "proposal_id", "proposal_path", "status", "ops", "rules",
-                              "events"})
+                             {"ts", "proposal_id", "proposal_path", "proposal_sha256",
+                              "status", "ops", "rules", "events"})
             self.assertNotIn(MARK, json.dumps(record))
 
     def test_corrupt_ledger_refuses(self):
