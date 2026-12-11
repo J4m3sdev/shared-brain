@@ -11,11 +11,17 @@ U1 = "0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f"
 INTAKE_NAME = f"2026-01-15-{U1}-coder.md"
 PROPOSAL_NAME = "2026-01-15-acme-website-status.md"
 
-NOTE = "---\ntitle: Alpha\ndate: 2026-01-05\ntype: project\ncategory: projects\n---\n\n# Alpha\n\n## Heading\n"
+NOTE = (
+    "---\ntitle: Alpha\ndate: 2026-01-05\ntype: project\ncategory: projects\n---\n"
+    "\n# Alpha\n\n## Heading\n"
+)
 BASE = {
     "projects/alpha.md": NOTE,
     "_index/projects.md": "---\ntitle: Projects index\ntype: index\n---\n\n- [[projects/alpha]]\n",
-    "templates/project.md": "---\ntitle: \"{{title}}\"\ndate: \"{{date:YYYY-MM-DD}}\"\ntype: project\n---\n\n[[{{title}}]] [[nowhere]]\n",
+    "templates/project.md": (
+        "---\ntitle: \"{{title}}\"\ndate: \"{{date:YYYY-MM-DD}}\"\ntype: project\n---\n"
+        "\n[[{{title}}]] [[nowhere]]\n"
+    ),
     "intake/README.md": "Inbox. [[not-checked]]\n",
     "intake/RECEIPTS.md": "| event_id |\n",
     "intake/proposals/.gitkeep": "",
@@ -46,7 +52,9 @@ class VaultTests(VaultTestCase):
     def test_wiki_links(self):
         text = "\n".join([
             "[[projects/alpha]] [[projects/alpha.md]] [[projects/alpha|Alpha]]",  # 1 good
-            "[[projects/alpha#Heading]] [[projects/alpha#Heading|x]] ![[projects/alpha]] [[#local]]",  # 2 good
+            # 2 good
+            "[[projects/alpha#Heading]] [[projects/alpha#Heading|x]] "
+            "![[projects/alpha]] [[#local]]",
             "```", "[[missing-in-fence]]", "```",  # 3-5 ignored
             "Inline `[[missing-inline]]` code is ignored.",  # 6
             "[[missing]]",  # 7 broken
@@ -92,10 +100,16 @@ class VaultTests(VaultTestCase):
     def test_config_deny_list_and_bad_config(self):
         intake = (FIX / "intake" / INTAKE_NAME).read_text(encoding="utf-8")
         proposal = (FIX / "proposals" / PROPOSAL_NAME).read_text(encoding="utf-8")
-        proposal = proposal.replace('"path": "projects/example-acme-website.md"', '"path": "_meta/x.md"')
-        config = (ROOT / "vault-template" / "_meta" / "publisher-config.json").read_text(encoding="utf-8")
-        found = self.check({f"intake/{INTAKE_NAME}": intake, f"intake/proposals/{PROPOSAL_NAME}": proposal,
-                            "_meta/publisher-config.json": config})
+        proposal = proposal.replace(
+            '"path": "projects/example-acme-website.md"', '"path": "_meta/x.md"'
+        )
+        config_path = ROOT / "vault-template" / "_meta" / "publisher-config.json"
+        config = config_path.read_text(encoding="utf-8")
+        found = self.check({
+            f"intake/{INTAKE_NAME}": intake,
+            f"intake/proposals/{PROPOSAL_NAME}": proposal,
+            "_meta/publisher-config.json": config
+        })
         self.assertEqual({r for _, _, r, _ in found}, {"op-denied", "op-not-writable"})
         found = self.check({"_meta/publisher-config.json": "{\n  \"deny\": [,]\n}\n"})
         self.assertEqual(found, [("_meta/publisher-config.json", 2, "config-json", "error")])
@@ -106,12 +120,17 @@ class ExamplesRootTests(unittest.TestCase):
         intake = (FIX / "intake" / INTAKE_NAME).read_text(encoding="utf-8")
         proposal = (FIX / "proposals" / PROPOSAL_NAME).read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as root:
-            build(root, {f"intake/{INTAKE_NAME}": intake, f"intake/proposals/{PROPOSAL_NAME}": proposal,
-                         "README.md": "[[not-checked-in-examples]]\n"})
+            build(root, {
+                f"intake/{INTAKE_NAME}": intake,
+                f"intake/proposals/{PROPOSAL_NAME}": proposal,
+                "README.md": "[[not-checked-in-examples]]\n"
+            })
             self.assertTrue(is_examples_root(root))
             self.assertEqual(validate_vault(root), [])
             build(root, {"intake/2026-01-15-bad.md": "x\n"})
-            self.assertEqual({f.rule for f in validate_vault(root)}, {"intake-filename", "frontmatter"})
+            self.assertEqual({f.rule for f in validate_vault(root)}, {
+                "intake-filename", "frontmatter"
+            })
         self.assertFalse(is_examples_root(ROOT / "vault-template"))
 
 

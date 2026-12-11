@@ -31,7 +31,8 @@ class ParseFrontmatterTests(unittest.TestCase):
 
     def test_lists(self):
         data, _, _ = parse_frontmatter(fm(
-            "tags: [a, 'b, c', \"d\"]\nempty: []\nitems:\n  - one\n  - 'two'\nflat:\n- x\nafter: y\n"))
+            "tags: [a, 'b, c', \"d\"]\nempty: []\nitems:\n  - one\n  - 'two'\n"
+            "flat:\n- x\nafter: y\n"))
         self.assertEqual(data["tags"], ["a", "b, c", "d"])
         self.assertEqual(data["empty"], [])
         self.assertEqual(data["items"], ["one", "two"])

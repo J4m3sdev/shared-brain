@@ -70,7 +70,9 @@ class PrivacyTests(unittest.TestCase):
 
     def test_line_numbers_and_crlf(self):
         text = "ok\r\n" + IPV4 + "\r\nfine\r\n" + MAC + " and " + IPV4 + "\n"
-        self.assertEqual(scan_privacy(text), [(2, "ipv4-address"), (4, "ipv4-address"), (4, "mac-address")])
+        self.assertEqual(scan_privacy(text), [
+            (2, "ipv4-address"), (4, "ipv4-address"), (4, "mac-address")
+        ])
 
 
 if __name__ == "__main__":

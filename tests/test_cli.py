@@ -46,12 +46,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertEqual(len(lines), 3)
-        self.assertEqual(lines, sorted(lines, key=lambda s: (s.split(":")[0], int(s.split(":")[1]))))
-        self.assertTrue(lines[0].endswith("a.md:2: [broken-link] [[gone]] does not resolve to a vault file"))
+        self.assertEqual(lines, sorted(lines, key=lambda s: (
+            s.split(":")[0], int(s.split(":")[1])
+        )))
+        self.assertTrue(lines[0].endswith(
+            "a.md:2: [broken-link] [[gone]] does not resolve to a vault file"
+        ))
         self.assertIn("3 error(s), 0 warning(s)", err)
 
     def test_warnings_only_with_strict(self):
-        with vault_with({f"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL}) as root:
+        with vault_with({"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL}) as root:
             code, out, _ = run(root)
             self.assertEqual(code, 0)
             self.assertIn("[source-event-missing] warning:", out)
@@ -76,13 +80,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(run(str(FIX / "proposals" / "2026-01-17-two-json-blocks.md"))[0], 1)
 
     def test_usage_errors(self):
-        self.assertEqual(run(str(ROOT / "vault-template" / "projects" / "example-acme-website.md"))[0], 2)
+        self.assertEqual(
+            run(str(ROOT / "vault-template" / "projects" / "example-acme-website.md"))[0], 2
+        )
         self.assertEqual(run(str(ROOT / "does-not-exist"))[0], 2)
         self.assertEqual(run(TEMPLATE, "--format", "xml")[0], 2)
         self.assertEqual(run()[0], 2)
 
     def test_script_entry_point(self):
-        proc = subprocess.run([sys.executable, str(SCRIPT), TEMPLATE, "--strict"], capture_output=True, text=True)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), TEMPLATE, "--strict"], capture_output=True, text=True
+        )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 

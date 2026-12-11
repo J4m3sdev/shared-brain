@@ -13,7 +13,9 @@ HOLD_NAME = "2026-01-16-acme-launch-hold.md"
 VALID = (FIX / NAME).read_text(encoding="utf-8")
 HOLD = (FIX / HOLD_NAME).read_text(encoding="utf-8")
 SCHEMA = load_schema("proposal")
-CONFIG = json.loads((ROOT / "vault-template" / "_meta" / "publisher-config.json").read_text(encoding="utf-8"))
+CONFIG = json.loads(
+    (ROOT / "vault-template" / "_meta" / "publisher-config.json").read_text(encoding="utf-8")
+)
 SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 OP_PATH = '"path": "projects/example-acme-website.md"'
 
@@ -38,12 +40,23 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(rules(VALID, "2026-02-30-acme-website-status.md"), {"invalid-date"})
 
     def test_frontmatter_and_schema(self):
-        self.assertEqual(rules(VALID.replace("2026-01-15T10:00:00", "2026-02-30T10:00:00")), {"invalid-datetime"})
-        self.assertEqual(rules(VALID.replace("+00:00\"", "\"")), {"proposal-schema", "invalid-datetime"})
-        self.assertEqual(rules(VALID.replace(f"source_sha256: {SHA}", "source_sha256: abc123")), {"proposal-schema"})
-        self.assertEqual(rules(VALID.replace("mode: auto_apply", "mode: yolo")), {"proposal-schema"})
-        self.assertEqual(rules(VALID.replace("schema_version: 1", "schema_version: 1\nschema_version: 1")),
-                         {"frontmatter"})
+        self.assertEqual(
+            rules(VALID.replace("2026-01-15T10:00:00", "2026-02-30T10:00:00")), {"invalid-datetime"}
+        )
+        self.assertEqual(rules(VALID.replace("+00:00\"", "\"")), {
+            "proposal-schema", "invalid-datetime"
+        })
+        self.assertEqual(
+            rules(VALID.replace(f"source_sha256: {SHA}", "source_sha256: abc123")),
+            {"proposal-schema"},
+        )
+        self.assertEqual(
+            rules(VALID.replace("mode: auto_apply", "mode: yolo")), {"proposal-schema"}
+        )
+        self.assertEqual(
+            rules(VALID.replace("schema_version: 1", "schema_version: 1\nschema_version: 1")),
+            {"frontmatter"},
+        )
         findings = run(VALID.replace("status: pending", "status: done"))
         self.assertEqual([(f.line, f.rule) for f in findings], [(7, "proposal-schema")])
 
@@ -54,8 +67,12 @@ class ProposalTests(unittest.TestCase):
                          {"source-event-mismatch"})
         with tempfile.TemporaryDirectory() as vault:
             findings = run(VALID, vault_root=vault)
-            self.assertEqual([(f.rule, f.severity) for f in findings], [("source-event-missing", "warning")])
-            intake = Path(vault, "intake", "2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md")
+            self.assertEqual([(f.rule, f.severity) for f in findings], [(
+                "source-event-missing", "warning"
+            )])
+            intake = Path(
+                vault, "intake", "2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md"
+            )
             intake.parent.mkdir()
             intake.write_text("x", encoding="utf-8")
             self.assertEqual(run(VALID, vault_root=vault), [])
@@ -91,21 +108,31 @@ class ProposalTests(unittest.TestCase):
     def test_operations_json_and_schema(self):
         findings = run(VALID.replace('"text": "- 2026', '"text" "- 2026'))
         self.assertEqual([(f.line, f.rule) for f in findings], [(29, "operations-json")])
-        self.assertEqual(rules(VALID.replace('"append_under_heading"', '"delete_file"')), {"operations-schema"})
-        self.assertEqual(rules(VALID.replace(f'"expected_sha256": "{SHA}"', '"expected_sha256": null')),
-                         {"operations-schema"})
+        self.assertEqual(
+            rules(VALID.replace('"append_under_heading"', '"delete_file"')), {"operations-schema"}
+        )
+        self.assertEqual(
+            rules(VALID.replace(f'"expected_sha256": "{SHA}"', '"expected_sha256": null')),
+            {"operations-schema"},
+        )
 
     def test_sections(self):
-        self.assertEqual(rules(VALID.replace("## Claims & Provenance", "## Claims")), {"missing-section"})
+        self.assertEqual(
+            rules(VALID.replace("## Claims & Provenance", "## Claims")), {"missing-section"}
+        )
         self.assertEqual(rules(VALID.replace("## Operations", "## Ops")), {"missing-section"})
         self.assertEqual(rules(VALID.replace("| quote |", "| excerpt |")), {"claims-table"})
         self.assertEqual(rules(VALID.replace("| verified_direct |", "| maybe |")), {"claims-table"})
         self.assertEqual(rules(VALID.replace("| apply |", "|")), {"claims-table"})
-        self.assertEqual(rules(VALID.replace("## Operations", "## Claims & Provenance\n\n## Operations")),
-                         {"duplicate-section"})
+        self.assertEqual(
+            rules(VALID.replace("## Operations", "## Claims & Provenance\n\n## Operations")),
+            {"duplicate-section"},
+        )
 
     def test_review_holds(self):
-        no_holds = HOLD.replace("## Review Holds\n\n- Rewrites the \"Resume here\" line, so a human must approve.\n", "")
+        no_holds = HOLD.replace(
+            "## Review Holds\n\n- Rewrites the \"Resume here\" line, so a human must approve.\n", ""
+        )
         self.assertEqual(rules(no_holds, HOLD_NAME), {"missing-section"})
         empty = HOLD.replace("- Rewrites the \"Resume here\" line, so a human must approve.", "")
         self.assertEqual(rules(empty, HOLD_NAME), {"review-holds"})

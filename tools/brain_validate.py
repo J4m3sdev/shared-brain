@@ -327,7 +327,9 @@ def _same(a: Any, b: Any) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
-def validate_schema(instance: Any, schema: dict, defs: dict | None = None, path: str = "$") -> list[str]:
+def validate_schema(
+    instance: Any, schema: dict, defs: dict | None = None, path: str = "$"
+) -> list[str]:
     """Return a list of error strings (empty when valid)."""
     if defs is None:
         defs = schema.get("$defs", {})
@@ -411,32 +413,43 @@ _HEX4 = r"[0-9a-f]{1,4}"
 _HEX4_RUN = _HEX4 + r"(?::" + _HEX4 + r"){0,6}"
 _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = r"(?:" + _TAILNET + r"|local|lan|internal|home" + _DOT + r"arpa)"
-_KEY_WORDS = r"(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|token)"
+_KEY_WORDS = (
+    r"(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key"
+    r"|auth[_-]?token|access[_-]?token|token)"
+)
 _PLACEHOLDER = r"(?!<|\*{3}|redacted\b|none\b|null\b)"
 
 PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv4-address",
-        re.compile(r"(?<![0-9.])" + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}(?![0-9]|" + _DOT + r"[0-9])"),
+        re.compile(
+            r"(?<![0-9.])" + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
+            + r"(?![0-9]|" + _DOT + r"[0-9])"
+        ),
         "IPv4 address literal",
     ),
     PrivacyPattern(
         "ipv6-address",
         re.compile(
-            r"(?<![0-9a-z:])(?:" + _HEX4 + r"(?::" + _HEX4 + r"){7}|" + _HEX4_RUN + r"::(?:" + _HEX4_RUN + r")?)(?![0-9a-z:])",
+            r"(?<![0-9a-z:])(?:" + _HEX4 + r"(?::" + _HEX4 + r"){7}|"
+            + _HEX4_RUN + r"::(?:" + _HEX4_RUN + r")?)(?![0-9a-z:])",
             re.IGNORECASE,
         ),
         "IPv6 address literal (full or compressed with a leading group)",
     ),
     PrivacyPattern(
         "mac-address",
-        re.compile(r"(?<![0-9a-z:-])[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z:-])", re.IGNORECASE),
+        re.compile(
+            r"(?<![0-9a-z:-])[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z:-])",
+            re.IGNORECASE,
+        ),
         "MAC address",
     ),
     PrivacyPattern(
         "private-hostname",
         re.compile(
-            r"(?<![0-9a-z.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:" + _DOT + r"[a-z0-9-]+)*" + _DOT + _PRIVATE_SUFFIX + r"(?![0-9a-z-])",
+            r"(?<![0-9a-z.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:" + _DOT + r"[a-z0-9-]+)*"
+            + _DOT + _PRIVATE_SUFFIX + r"(?![0-9a-z-])",
             re.IGNORECASE,
         ),
         "tailnet or internal hostname",
@@ -448,7 +461,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     ),
     PrivacyPattern(
         "github-token",
-        re.compile(r"\b(?:" + "gh" + r"[pousr]" + "_" + r"[A-Za-z0-9]{20,}|" + "github" + "_pat_" + r"[A-Za-z0-9_]{20,})"),
+        re.compile(
+            r"\b(?:" + "gh" + r"[pousr]" + "_" + r"[A-Za-z0-9]{20,}|"
+            + "github" + "_pat_" + r"[A-Za-z0-9_]{20,})"
+        ),
         "GitHub token",
     ),
     PrivacyPattern(
@@ -473,7 +489,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     ),
     PrivacyPattern(
         "secret-assignment",
-        re.compile(r"\b" + _KEY_WORDS + r"\s*[:=]\s*" + _PLACEHOLDER + r"[\"']?[^\s\"'<]{6,}", re.IGNORECASE),
+        re.compile(
+            r"\b" + _KEY_WORDS + r"\s*[:=]\s*" + _PLACEHOLDER + r"[\"']?[^\s\"'<]{6,}",
+            re.IGNORECASE,
+        ),
         "password, secret or token assigned a value",
     ),
 )
@@ -498,7 +517,9 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _SLUG = r"[a-z0-9][a-z0-9-]*"
 INTAKE_NAME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})-(" + _UUID + r")-(" + _SLUG + r")\.md$")
 PROPOSAL_NAME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})-(" + _SLUG + r")\.md$")
-CLAIMS_COLUMNS = ("claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition")
+CLAIMS_COLUMNS = (
+    "claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition"
+)
 VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
@@ -581,7 +602,9 @@ def _fenced_blocks(lines: list[str], offset: int = 1) -> list[tuple[int, str, li
     return blocks
 
 
-def _sections(lines: list[str], offset: int) -> tuple[dict[str, tuple[int, list[str]]], list[tuple[int, str]]]:
+def _sections(lines: list[str], offset: int) -> tuple[
+    dict[str, tuple[int, list[str]]], list[tuple[int, str]]
+]:
     """Split Markdown into `## ` sections, ignoring headings inside fences.
 
     Returns ({title: (heading_line, content_lines)}, [(line, duplicate_title)]).
@@ -628,7 +651,9 @@ def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dic
         findings.append(Finding(path, e.line, "frontmatter", e.msg))
         return None, "", 1
     if data is None:
-        findings.append(Finding(path, 1, "frontmatter", "missing YAML frontmatter (file must start with '---')"))
+        findings.append(Finding(
+            path, 1, "frontmatter", "missing YAML frontmatter (file must start with '---')"
+        ))
     return data, body, body_line
 
 
@@ -643,17 +668,31 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
 
     m = INTAKE_NAME_RE.match(Path(path).name)
     if not m:
-        findings.append(Finding(path, 1, "intake-filename",
-                                "filename must be YYYY-MM-DD-<uuid>-<agent>.md (lowercase uuid and agent)"))
+        findings.append(Finding(
+            path,
+            1,
+            "intake-filename",
+            "filename must be YYYY-MM-DD-<uuid>-<agent>.md (lowercase uuid and agent)",
+        ))
     elif not _is_calendar_date(m.group(1)):
-        findings.append(Finding(path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"))
+        findings.append(Finding(
+            path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
+        ))
 
     for ln, name in scan_privacy(text):
-        findings.append(Finding(path, ln, f"privacy-{name}",
-                                f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault"))
+        findings.append(Finding(
+            path,
+            ln,
+            f"privacy-{name}",
+            f"possible {_PRIVACY_BY_NAME[name].description}; never put this in the vault",
+        ))
     for open_line, _, _, _ in _fenced_blocks(lines):
-        findings.append(Finding(path, open_line, "no-code-blocks",
-                                "fenced code blocks are not allowed in intake; summarise and cite instead"))
+        findings.append(Finding(
+            path,
+            open_line,
+            "no-code-blocks",
+            "fenced code blocks are not allowed in intake; summarise and cite instead",
+        ))
 
     data, body, body_line = _parse_or_report(path, text, findings)
     if data is None:
@@ -662,16 +701,30 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     findings += _schema_findings(path, validate_schema(data, schema), key_lines, "intake-schema")
 
     value = data.get("date")
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) and not _is_calendar_date(value):
-        findings.append(Finding(path, key_lines.get("date", 1), "invalid-date", f"date {value} is not a real calendar date"))
+    looks_like_date = isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
+    if looks_like_date and not _is_calendar_date(value):
+        findings.append(Finding(
+            path,
+            key_lines.get("date", 1),
+            "invalid-date",
+            f"date {value} is not a real calendar date",
+        ))
     if m:
-        for key, expected in (("date", m.group(1)), ("event_id", m.group(2)), ("agent", m.group(3))):
+        for key, expected in (
+            ("date", m.group(1)), ("event_id", m.group(2)), ("agent", m.group(3))
+        ):
             value = data.get(key)
             if isinstance(value, str) and value != expected:
-                findings.append(Finding(path, key_lines.get(key, 1), "filename-mismatch",
-                                        f"{key} {value!r} does not match filename part {expected!r}"))
+                findings.append(Finding(
+                    path,
+                    key_lines.get(key, 1),
+                    "filename-mismatch",
+                    f"{key} {value!r} does not match filename part {expected!r}",
+                ))
     if not body.strip():
-        findings.append(Finding(path, min(body_line, len(lines)), "empty-body", "intake note body is empty"))
+        findings.append(Finding(
+            path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
+        ))
     return findings
 
 
@@ -708,13 +761,20 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
 
 
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
-    rows = [(heading_line + 1 + k, line.strip()) for k, line in enumerate(content) if line.strip().startswith("|")]
+    rows = [
+        (heading_line + 1 + k, line.strip()) for k,
+        line in enumerate(content) if line.strip().startswith("|")
+    ]
     wanted = " | ".join(CLAIMS_COLUMNS)
     if not rows:
-        return [Finding(path, heading_line, "claims-table", f"section needs a table with columns: {wanted}")]
+        return [Finding(
+            path, heading_line, "claims-table", f"section needs a table with columns: {wanted}"
+        )]
     header_line, header = rows[0]
     if tuple(c.lower() for c in _table_cells(header)) != CLAIMS_COLUMNS:
-        return [Finding(path, header_line, "claims-table", f"table columns must be exactly: {wanted}")]
+        return [Finding(
+            path, header_line, "claims-table", f"table columns must be exactly: {wanted}"
+        )]
     if len(rows) < 2 or not re.fullmatch(r"[\s|:-]+", rows[1][1]):
         return [Finding(path, header_line, "claims-table", "table is missing its separator row")]
     if len(rows) < 3:
@@ -723,10 +783,19 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
     for ln, row in rows[2:]:
         cells = _table_cells(row)
         if len(cells) != len(CLAIMS_COLUMNS):
-            findings.append(Finding(path, ln, "claims-table", f"row has {len(cells)} cells, expected {len(CLAIMS_COLUMNS)}"))
+            findings.append(Finding(
+                path,
+                ln,
+                "claims-table",
+                f"row has {len(cells)} cells, expected {len(CLAIMS_COLUMNS)}",
+            ))
         elif cells[1].strip("`") not in VERIFICATION_LEVELS:
-            findings.append(Finding(path, ln, "claims-table",
-                                    f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}"))
+            findings.append(Finding(
+                path,
+                ln,
+                "claims-table",
+                f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}",
+            ))
     return findings
 
 
@@ -736,11 +805,17 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
         if not closed:
-            findings.append(Finding(path, open_line, "operations-block", "code fence is never closed"))
+            findings.append(Finding(
+                path, open_line, "operations-block", "code fence is never closed"
+            ))
     json_blocks = [b for b in blocks if b[1] == "json"]
     if len(json_blocks) != 1:
-        findings.append(Finding(path, heading_line, "operations-block",
-                                f"section needs exactly one ```json block, found {len(json_blocks)}"))
+        findings.append(Finding(
+            path,
+            heading_line,
+            "operations-block",
+            f"section needs exactly one ```json block, found {len(json_blocks)}",
+        ))
         return findings
     open_line, _, body, closed = json_blocks[0]
     if not closed:
@@ -748,7 +823,12 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     try:
         data = json.loads("\n".join(body))
     except json.JSONDecodeError as e:
-        findings.append(Finding(path, open_line + e.lineno, "operations-json", f"invalid JSON: {e.msg} (column {e.colno})"))
+        findings.append(Finding(
+            path,
+            open_line + e.lineno,
+            "operations-json",
+            f"invalid JSON: {e.msg} (column {e.colno})",
+        ))
         return findings
     errors = validate_schema(data, {"$ref": "#/$defs/operations"}, defs=schema.get("$defs", {}))
     findings += [Finding(path, open_line, "operations-schema", error) for error in errors]
@@ -756,7 +836,9 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     for i, op in enumerate(ops if isinstance(ops, list) else []):
         if isinstance(op, dict) and isinstance(op.get("path"), str):
             for rule, msg in _op_path_problems(op["path"], config):
-                findings.append(Finding(path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"))
+                findings.append(Finding(
+                    path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"
+                ))
     return findings
 
 
@@ -770,9 +852,13 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
 
     m = PROPOSAL_NAME_RE.match(Path(path).name)
     if not m:
-        findings.append(Finding(path, 1, "proposal-filename", "filename must be YYYY-MM-DD-<proposal_id>.md"))
+        findings.append(Finding(
+            path, 1, "proposal-filename", "filename must be YYYY-MM-DD-<proposal_id>.md"
+        ))
     elif not _is_calendar_date(m.group(1)):
-        findings.append(Finding(path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"))
+        findings.append(Finding(
+            path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
+        ))
 
     data, body, body_line = _parse_or_report(path, text, findings)
     if data is None:
@@ -782,33 +868,59 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
 
     created = data.get("created_at")
     if isinstance(created, str) and not _is_aware_datetime(created):
-        findings.append(Finding(path, key_lines.get("created_at", 1), "invalid-datetime",
-                                f"created_at {created!r} is not a real ISO 8601 date-time with offset"))
+        findings.append(Finding(
+            path,
+            key_lines.get("created_at", 1),
+            "invalid-datetime",
+            f"created_at {created!r} is not a real ISO 8601 date-time with offset",
+        ))
     if m and isinstance(data.get("proposal_id"), str) and data["proposal_id"] != m.group(2):
-        findings.append(Finding(path, key_lines.get("proposal_id", 1), "filename-mismatch",
-                                f"proposal_id {data['proposal_id']!r} does not match filename part {m.group(2)!r}"))
+        findings.append(Finding(
+            path,
+            key_lines.get("proposal_id", 1),
+            "filename-mismatch",
+            f"proposal_id {data['proposal_id']!r} does not match filename part {m.group(2)!r}",
+        ))
 
     events = data.get("source_events")
     events_line = key_lines.get("source_events", 1)
     for i, event in enumerate(events if isinstance(events, list) else []):
         intake_path = event.get("intake_path") if isinstance(event, dict) else None
-        if not isinstance(intake_path, str) or not intake_path.startswith("intake/") or ".." in intake_path.split("/"):
+        if (
+            not isinstance(intake_path, str)
+            or not intake_path.startswith("intake/")
+            or ".." in intake_path.split("/")
+        ):
             continue
         name_match = INTAKE_NAME_RE.match(intake_path.rsplit("/", 1)[-1])
-        if name_match and isinstance(event.get("event_id"), str) and event["event_id"] != name_match.group(2):
-            findings.append(Finding(path, events_line, "source-event-mismatch",
-                                    f"source_events[{i}].event_id does not match the uuid in its intake_path"))
+        event_id = event.get("event_id")
+        if name_match and isinstance(event_id, str) and event_id != name_match.group(2):
+            findings.append(Finding(
+                path,
+                events_line,
+                "source-event-mismatch",
+                f"source_events[{i}].event_id does not match the uuid in its intake_path",
+            ))
         if vault_root is not None and not (Path(vault_root) / intake_path).is_file():
-            findings.append(Finding(path, events_line, "source-event-missing",
-                                    f"source_events[{i}].intake_path {intake_path!r} not found in vault", "warning"))
+            findings.append(Finding(
+                path,
+                events_line,
+                "source-event-missing",
+                f"source_events[{i}].intake_path {intake_path!r} not found in vault",
+                "warning",
+            ))
 
     body_lines = body.split("\n")
     sections, duplicates = _sections(body_lines, body_line)
     for ln, title in duplicates:
-        findings.append(Finding(path, ln, "duplicate-section", f"section '## {title}' appears more than once"))
+        findings.append(Finding(
+            path, ln, "duplicate-section", f"section '## {title}' appears more than once"
+        ))
     for title in ("Claims & Provenance", "Operations"):
         if title not in sections:
-            findings.append(Finding(path, body_line, "missing-section", f"missing required section '## {title}'"))
+            findings.append(Finding(
+                path, body_line, "missing-section", f"missing required section '## {title}'"
+            ))
     if "Claims & Provenance" in sections:
         findings += _check_claims(path, *sections["Claims & Provenance"])
     if data.get("mode") == "review_hold":
@@ -851,7 +963,9 @@ def is_examples_root(root) -> bool:
     root = Path(root)
     if not (root / "intake" / "proposals").is_dir():
         return False
-    return not [p for p in root.iterdir() if p.is_dir() and p.name != "intake" and p.name not in _SKIP_DIRS]
+    return not [
+        p for p in root.iterdir() if p.is_dir() and p.name != "intake" and p.name not in _SKIP_DIRS
+    ]
 
 
 def load_config(root) -> tuple[dict | None, list[Finding]]:
@@ -861,7 +975,9 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return None, [Finding(CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})")]
+        return None, [Finding(
+            CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})"
+        )]
     if not isinstance(config, dict):
         return None, [Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")]
     return config, []
@@ -884,7 +1000,9 @@ def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
         for link in _WIKI_LINK_RE.finditer(line):
             target = link.group(1).split("|", 1)[0].split("#", 1)[0].strip().rstrip("\\").strip()
             if target and target not in files and target + ".md" not in files:
-                findings.append(Finding(rel, ln, "broken-link", f"[[{link.group(1)}]] does not resolve to a vault file"))
+                findings.append(Finding(
+                    rel, ln, "broken-link", f"[[{link.group(1)}]] does not resolve to a vault file"
+                ))
     return findings
 
 
@@ -895,7 +1013,9 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
         if value is None or (isinstance(value, str) and not value.strip()):
             findings.append(Finding(rel, 1, "note-frontmatter", f"missing required field '{key}'"))
     if data.get("date") is not None and not _is_calendar_date(data["date"]):
-        findings.append(Finding(rel, key_lines.get("date", 1), "note-date", "date must be a real YYYY-MM-DD date"))
+        findings.append(Finding(
+            rel, key_lines.get("date", 1), "note-date", "date must be a real YYYY-MM-DD date"
+        ))
     if data.get("category") is not None and data["category"] != folder:
         findings.append(Finding(rel, key_lines.get("category", 1), "note-category",
                                 f"category {data['category']!r} must match folder {folder!r}"))
@@ -914,10 +1034,16 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
 
     if parts[0] == "intake":
         if len(parts) == 2:
-            return [] if parts[1] in _INTAKE_SPECIAL else validate_intake_file(rel, text, schemas["intake"])
+            return [] if parts[1] in _INTAKE_SPECIAL else validate_intake_file(
+                rel, text, schemas["intake"]
+            )
         if len(parts) == 3 and parts[1] == "proposals":
-            return [] if parts[2] == "README.md" else validate_proposal_file(rel, text, schemas["proposal"], config, root)
-        return [Finding(rel, 1, "intake-layout", "intake/ may only hold intake notes and proposals/", "warning")]
+            return [] if parts[2] == "README.md" else validate_proposal_file(
+                rel, text, schemas["proposal"], config, root
+            )
+        return [Finding(
+            rel, 1, "intake-layout", "intake/ may only hold intake notes and proposals/", "warning"
+        )]
 
     findings: list[Finding] = []
     data, parse_failed = None, False
@@ -930,16 +1056,23 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
 
     if parts[0] == "templates":
         if not parse_failed and (data is None or data.get("type") in (None, "")):
-            findings.append(Finding(rel, 1, "template-frontmatter", "templates need frontmatter with a 'type' field"))
+            findings.append(Finding(
+                rel, 1, "template-frontmatter", "templates need frontmatter with a 'type' field"
+            ))
         return findings  # placeholders and links are allowed in templates
 
     if parts[0] in CANONICAL_FOLDERS and len(parts) >= 2 and not parse_failed:
         if data is None:
-            findings.append(Finding(rel, 1, "note-frontmatter",
-                                    f"missing frontmatter ({', '.join(NOTE_REQUIRED)} are required)"))
+            findings.append(Finding(
+                rel,
+                1,
+                "note-frontmatter",
+                f"missing frontmatter ({', '.join(NOTE_REQUIRED)} are required)",
+            ))
         else:
             findings += _note_findings(rel, data, _key_lines(lines), parts[0])
-    if parts[0] == "_index" and len(parts) == 2 and not parse_failed and (data or {}).get("type") != "index":
+    is_index = parts[0] == "_index" and len(parts) == 2
+    if is_index and not parse_failed and (data or {}).get("type") != "index":
         findings.append(Finding(rel, 1, "index-type", "index notes need 'type: index'"))
     return findings + _link_findings(rel, text, files)
 
@@ -972,15 +1105,22 @@ def validate_single_file(path) -> list[Finding]:
     if parent.name == "proposals":
         root = parent.parent.parent if parent.parent.name == "intake" else None
         config, findings = load_config(root) if root else (None, [])
-        return findings + validate_proposal_file(str(path), text, load_schema("proposal"), config, root)
+        return findings + validate_proposal_file(
+            str(path), text, load_schema("proposal"), config, root
+        )
     if parent.name == "intake" and path.name not in _INTAKE_SPECIAL:
         return validate_intake_file(str(path), text, load_schema("intake"))
-    raise UsageError(f"{path}: only intake notes and proposals can be validated alone; pass the vault folder instead")
+    raise UsageError(
+        f"{path}: only intake notes and proposals can be validated alone; "
+        "pass the vault folder instead"
+    )
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="brain_validate.py",
-                                     description="Validate a shared-brain vault, examples folder, intake note or proposal.")
+    parser = argparse.ArgumentParser(
+        prog="brain_validate.py",
+        description="Validate a shared-brain vault, examples folder, intake note or proposal.",
+    )
     parser.add_argument("path", help="vault root, examples root, or a single intake/proposal file")
     parser.add_argument("--strict", action="store_true", help="treat warnings as errors")
     parser.add_argument("--format", choices=("text", "json"), default="text")
@@ -992,7 +1132,9 @@ def main(argv=None) -> int:
     target = Path(args.path)
     try:
         if target.is_dir():
-            findings = [replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)]
+            findings = [
+                replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
+            ]
         elif target.is_file():
             findings = validate_single_file(target)
         else:

@@ -24,7 +24,8 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(run(VALID), [])
 
     def test_bom_crlf_and_quoted_date(self):
-        text = "\ufeff" + VALID.replace("date: 2026-01-15", "date: '2026-01-15'").replace("\n", "\r\n")
+        quoted = VALID.replace("date: 2026-01-15", "date: '2026-01-15'")
+        text = "\ufeff" + quoted.replace("\n", "\r\n")
         self.assertEqual(run(text), [])
 
     def test_fixture_agent_mismatch(self):
@@ -46,13 +47,17 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(rules(VALID, f"2026-01-16-{U1}-coder.md"), {"filename-mismatch"})
 
     def test_schema_failures(self):
-        self.assertEqual(rules(VALID.replace("scope: projects/example-acme-website\n", "")), {"intake-schema"})
+        self.assertEqual(
+            rules(VALID.replace("scope: projects/example-acme-website\n", "")), {"intake-schema"}
+        )
         self.assertEqual(rules(VALID.replace("scope:", "tags: [a]\nscope:")), {"intake-schema"})
         self.assertEqual(rules(VALID.replace(f"event_id: {U1}", f"event_id: {U1.upper()}")),
                          {"intake-schema", "filename-mismatch"})
 
     def test_frontmatter_errors(self):
-        self.assertEqual(rules(VALID.replace("agent: coder", "agent: coder\nagent: coder")), {"frontmatter"})
+        self.assertEqual(
+            rules(VALID.replace("agent: coder", "agent: coder\nagent: coder")), {"frontmatter"}
+        )
         self.assertEqual(rules(VALID.replace("---\n\n# Acme", "\n# Acme")), {"frontmatter"})
         self.assertEqual(rules("# no frontmatter\n"), {"frontmatter"})
 

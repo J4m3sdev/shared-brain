@@ -1,4 +1,3 @@
-import copy
 import unittest
 
 import _util  # noqa: F401
@@ -31,13 +30,16 @@ class IntakeSchemaTests(unittest.TestCase):
                 self.assertTrue(any(fragment in e for e in errors), errors)
         missing = dict(self.good)
         del missing["scope"]
-        self.assertEqual(validate_schema(missing, self.schema), ["$: missing required property 'scope'"])
+        self.assertEqual(validate_schema(missing, self.schema), [
+            "$: missing required property 'scope'"
+        ])
 
 
 class ProposalSchemaTests(unittest.TestCase):
     schema = load_schema("proposal")
     good = {
-        "schema_version": 1, "proposal_id": "acme-website-status", "created_at": "2026-01-15T09:30:00+00:00",
+        "schema_version": 1, "proposal_id": "acme-website-status",
+        "created_at": "2026-01-15T09:30:00+00:00",
         "created_by": "curator", "mode": "auto_apply", "status": "pending",
         "source_events": [{"event_id": UUID, "intake_path": f"intake/2026-01-15-{UUID}-coder.md",
                            "source_sha256": SHA}],
@@ -58,7 +60,9 @@ class ProposalSchemaTests(unittest.TestCase):
             ({"mode": "yolo"}, "must be one of"),
             ({"created_at": "2026-01-15T09:30:00"}, "$.created_at"),
             ({"source_events": []}, "at least 1 item"),
-            ({"source_events": [{"event_id": UUID, "intake_path": "notes/x.md", "source_sha256": "abc"}]},
+            ({"source_events": [
+                {"event_id": UUID, "intake_path": "notes/x.md", "source_sha256": "abc"}
+            ]},
              "$.source_events[0].intake_path"),
         ]
         for change, fragment in cases:
@@ -67,7 +71,12 @@ class ProposalSchemaTests(unittest.TestCase):
                 self.assertTrue(any(fragment in e for e in errors), errors)
 
     def test_operations(self):
-        create = {"op": "create_file", "path": "projects/new.md", "expected_sha256": None, "content": "# New\n"}
+        create = {
+            "op": "create_file",
+            "path": "projects/new.md",
+            "expected_sha256": None,
+            "content": "# New\n"
+        }
         replace = {"op": "replace_once", "path": "projects/a.md", "expected_sha256": SHA,
                    "old_text": "old", "new_text": ""}
         append = {"op": "append_under_heading", "path": "Current State.md", "expected_sha256": SHA,
@@ -105,7 +114,9 @@ class ValidatorTests(unittest.TestCase):
     def test_type_list_and_additional_schema(self):
         schema = {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
         self.assertEqual(validate_schema({"a": None, "b": "x"}, schema), [])
-        self.assertEqual(validate_schema({"a": 1}, schema), ["$.a: expected string or null, got integer"])
+        self.assertEqual(validate_schema({"a": 1}, schema), [
+            "$.a: expected string or null, got integer"
+        ])
 
 
 if __name__ == "__main__":
