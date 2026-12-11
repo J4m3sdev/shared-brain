@@ -967,7 +967,7 @@ def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
 
 
 def _vault_path_state(root, rel: str) -> str:
-    """'symlink', 'missing', 'file', 'other' or 'error' for a vault-relative path,
+    """'symlink', 'missing', 'file', 'dir', 'other' or 'error' for a vault-relative path,
     checking each component without following symlinks.
 
     'error' means the operating system refused the lookup (for example a name that
@@ -982,7 +982,9 @@ def _vault_path_state(root, rel: str) -> str:
                 return "symlink"
             if not os.path.lexists(current):
                 return "missing"
-        return "file" if current.is_file() else "other"
+        if current.is_file():
+            return "file"
+        return "dir" if current.is_dir() else "other"
     except (OSError, ValueError):
         return "error"
 
@@ -1287,29 +1289,69 @@ def _walk_vault(root: Path) -> tuple[list[str], list[str]]:
 
 def is_examples_root(root) -> bool:
     """True for a folder holding only intake/ (with intake/proposals/), like an examples set."""
-    root = Path(root)
-    if not (root / "intake" / "proposals").is_dir():
+    if _vault_path_state(root, "intake/proposals") != "dir":
+        return False
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
         return False
     return not [
-        p for p in root.iterdir()
-        if p.is_dir() and not p.is_symlink() and p.name != "intake" and p.name not in _SKIP_DIRS
+        e for e in entries
+        if e.is_dir(follow_symlinks=False) and e.name != "intake" and e.name not in _SKIP_DIRS
     ]
 
 
+def _fail_closed() -> dict:
+    """The config used when the real one cannot be trusted: nothing is writable."""
+    return {"writable_roots": [], "deny": []}
+
+
+def _first_symlink(root, rel: str) -> str | None:
+    """The first component of rel (vault-relative) that is a symlink, if any."""
+    parts = rel.split("/")
+    for i in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:i])
+        try:
+            if (Path(root) / prefix).is_symlink():
+                return prefix
+        except (OSError, ValueError):
+            return None
+    return None
+
+
 def load_config(root) -> tuple[dict | None, list[Finding]]:
-    path = Path(root) / CONFIG_PATH
-    if not path.is_file():
+    """Load _meta/publisher-config.json.
+
+    Returns (None, []) only when there is no config at all. A config that exists but
+    cannot be trusted (symlinked, unreadable, not UTF-8, invalid JSON, not an object,
+    or with bad writable_roots/deny) fails closed: nothing is writable.
+    """
+    state = _vault_path_state(root, CONFIG_PATH)
+    if state == "missing":
         return None, []
+    if state == "symlink":
+        link = _first_symlink(root, CONFIG_PATH) or CONFIG_PATH
+        return _fail_closed(), [Finding(
+            link, 1, "symlink", "symlinks are not allowed in a vault; not followed"
+        )]
+    if state != "file":
+        return _fail_closed(), [Finding(
+            CONFIG_PATH, 1, "config-json", "config is not a readable regular file"
+        )]
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
+        config = json.loads((Path(root) / CONFIG_PATH).read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return None, [Finding(
+        return _fail_closed(), [Finding(
             CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})"
         )]
-    except (ValueError, RecursionError) as e:
-        return None, [Finding(CONFIG_PATH, 1, "config-json", f"invalid JSON: {type(e).__name__}")]
+    except (OSError, ValueError, RecursionError) as e:  # ValueError covers UnicodeDecodeError
+        return _fail_closed(), [Finding(
+            CONFIG_PATH, 1, "config-json", f"config could not be read: {type(e).__name__}"
+        )]
     if not isinstance(config, dict):
-        return None, [Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")]
+        return _fail_closed(), [
+            Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")
+        ]
     problems = []
     if "writable_roots" not in config:
         problems.append("missing 'writable_roots' (use [] to allow nothing)")
@@ -1318,8 +1360,7 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
             problems.append(f"'{key}' must be a list of non-empty strings")
     if problems:
-        # Fail closed: with a broken config nothing is writable.
-        return {"writable_roots": [], "deny": []}, [
+        return _fail_closed(), [
             Finding(CONFIG_PATH, 1, "config-json", problem) for problem in problems
         ]
     return config, []
@@ -1428,8 +1469,14 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
 def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None,
                       schemas: dict, examples: bool) -> list[Finding]:
     parts = rel.split("/")
-    if not rel.endswith(".md") or (examples and parts[0] != "intake"):
+    if examples and parts[0] != "intake":
         return []
+    if not rel.endswith(".md"):
+        if parts[0] == "intake" and parts[-1] != ".gitkeep":
+            return [Finding(rel, 1, "intake-layout",
+                            "intake/ only holds Markdown intake notes and proposals; not read",
+                            "warning")]
+        return []  # attachments elsewhere are ignored
     try:
         text = (root / rel).read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -1486,6 +1533,7 @@ def validate_vault(root) -> list[Finding]:
     config, findings = load_config(root)
     schemas = {"intake": load_schema("intake"), "proposal": load_schema("proposal")}
     files, links = _walk_vault(root)
+    findings = [f for f in findings if not (f.rule == "symlink" and f.path in links)]
     for rel in links:
         findings.append(
             Finding(rel, 1, "symlink", "symlinks are not allowed in a vault; not followed")
@@ -1516,6 +1564,12 @@ def validate_single_file(path) -> list[Finding]:
     if is_proposal or (parent.name == "intake" and path.name not in _INTAKE_SPECIAL):
         if path.is_symlink():
             return [Finding(str(path), 1, "symlink", "file is a symlink; not followed")]
+        folders = [path.parent]
+        if is_proposal and parent.parent.name == "intake":
+            folders.append(path.parent.parent)
+        for folder in folders:
+            if os.path.islink(folder.absolute()):
+                return [Finding(str(folder), 1, "symlink", "folder is a symlink; not followed")]
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
@@ -1524,6 +1578,9 @@ def validate_single_file(path) -> list[Finding]:
             return validate_intake_file(str(path), text, load_schema("intake"))
         root = parent.parent.parent if parent.parent.name == "intake" else None
         config, findings = load_config(root) if root else (None, [])
+        # Show the root as the user wrote it (like main() does for vaults) when possible.
+        shown_root = path.parent.parent.parent if len(path.parts) >= 4 else root
+        findings = [replace(f, path=(shown_root / f.path).as_posix()) for f in findings]
         return findings + validate_proposal_file(
             str(path), text, load_schema("proposal"), config, root
         )
@@ -1548,7 +1605,9 @@ def main(argv=None) -> int:
 
     target = Path(args.path)
     try:
-        if target.is_dir():
+        if target.is_symlink():  # before is_dir()/is_file(), which would follow it
+            findings = [Finding(args.path, 1, "symlink", "path is a symlink; not followed")]
+        elif target.is_dir():
             findings = [
                 replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
             ]
