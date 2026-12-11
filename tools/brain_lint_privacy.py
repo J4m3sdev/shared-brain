@@ -427,17 +427,38 @@ def lint(args) -> Report:
         else:
             report.mode = "tracked" if tracked is not None else "walk"
             for rel in (tracked if tracked is not None else walk(root, report)):
-                if os.path.realpath(os.path.join(root, rel)) == deny_real:
+                if _is_deny_list(os.path.join(root, rel), deny_real):
                     continue
                 scan(rel, *read_file(rel, vroot))
         apply_allow(results, allow, report.mode in ("tracked", "walk"), report)
     return report
 
 
+def _is_deny_list(path: str, deny_real: str) -> bool:
+    """path is the deny-list file itself (never scanned). A symlink is never it: its
+    name is scanned like any other, wherever it points."""
+    return not os.path.islink(path) and os.path.realpath(path) == deny_real
+
+
+def _no_trailing(given: str) -> str:
+    """given without trailing separators or '/.' parts, so a symlink named with them is
+    still seen as the symlink (lstat of 'link/' follows it). '/' stays '/'."""
+    seps = "/" + os.sep
+    name = given
+    while True:
+        trimmed = name.rstrip(seps)
+        if trimmed[-2:-1] in tuple(seps) and trimmed.endswith("."):
+            trimmed = trimmed[:-1]
+        if not trimmed or trimmed == name:
+            return name
+        name = trimmed
+
+
 def _explicit(given: str, root: str, vroot, deny_real: str, report: Report):
     """Yield (shown path, data, problem) for one path argument: a file, or every file
     below a folder. Paths inside the repo are read root-relative without following
     any symlink and shown repo-relative, so allow-list entries apply to them."""
+    given = _no_trailing(given)  # 'link/' and 'link/.' would name the link's target
     if not os.path.lexists(given):
         raise Usage("path-missing")
     if os.path.islink(given):  # never followed, but its name is scanned
@@ -449,7 +470,7 @@ def _explicit(given: str, root: str, vroot, deny_real: str, report: Report):
     else:
         files = [given]
     for path in files:
-        if os.path.realpath(path) == deny_real:
+        if _is_deny_list(path, deny_real):
             continue
         rel = _inside(path, root)
         if rel is not None:

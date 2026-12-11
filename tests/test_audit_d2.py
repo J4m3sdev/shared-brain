@@ -122,7 +122,8 @@ class UnreadableTests(unittest.TestCase):
             self.assertIn((".", "unreadable", "error"), keyed(validate_vault(root)))
             code, out, _ = run_main(root)
             self.assertEqual(code, 1)
-            self.assertIn(root + ": [unreadable]", out.replace(":1:", ":"))
+            self.assertIn(".: [unreadable]", out.replace(":1:", ":"))  # vault-relative
+            self.assertNotIn(root, out)
 
     def test_unreadable_file_is_an_error(self):
         with vault(base_files()) as root:
@@ -292,7 +293,7 @@ class SingleFileTests(unittest.TestCase):
             logical = os.path.join(root, "intake")
             with working_dir(logical, logical):
                 found = validate_single_file(INTAKE_NAME)
-            self.assertEqual([(f.path, f.rule) for f in found], [(".", "symlink")])
+            self.assertEqual([(f.path, f.rule) for f in found], [("intake", "symlink")])
             # Without PWD the working folder is only known resolved: documented limit.
             with working_dir(logical, None):
                 self.assertEqual(validate_single_file(INTAKE_NAME), [])
@@ -312,13 +313,13 @@ class SingleFileTests(unittest.TestCase):
         files = base_files()
         files["_meta/publisher-config.json"] = "{"
         with vault(files) as root:
-            cases = [(root, os.path.join("intake", "proposals", PROPOSAL_NAME),
-                      "_meta/publisher-config.json"),
-                     (os.path.join(root, "intake", "proposals"), PROPOSAL_NAME,
-                      "../../_meta/publisher-config.json"),
+            # Every finding path is vault-relative, however the file was named.
+            expected = "_meta/publisher-config.json"
+            cases = [(root, os.path.join("intake", "proposals", PROPOSAL_NAME), expected),
+                     (os.path.join(root, "intake", "proposals"), PROPOSAL_NAME, expected),
                      (os.path.dirname(root), os.path.join(os.path.basename(root), "intake",
                                                           "proposals", PROPOSAL_NAME),
-                      os.path.basename(root) + "/_meta/publisher-config.json")]
+                      expected)]
             for cwd, arg, expected in cases:
                 with self.subTest(arg=arg), working_dir(cwd, None):
                     code, out, _ = run_main(arg)

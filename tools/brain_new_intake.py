@@ -618,7 +618,8 @@ def _publish(intake: Intake, name: str, rel: str, data: bytes) -> tuple[str, lis
         raise Refused([bv.Finding(rel, 1, "sync-failed",
                                   "the note was published but intake/ could not be synced"
                                   f" ({_errno_name(e)}); it may not survive a crash. Run"
-                                  " again to confirm it")], rel, published=True) from None
+                                  " again to confirm it")] + warnings,  # cleanup-failed kept
+                      rel, published=True) from None
     return "written", warnings
 
 
@@ -767,7 +768,8 @@ def _main(argv) -> int:
     except Refused as r:
         status, rel, findings, note = "refused", r.path, bv.sort_findings(r.findings), None
         published = r.published
-    shown = None if rel is None else bv.safe_text(rel, None)
+    shown = (None if rel is None  # the one name check for every emitted value
+             else bv.REDACTED if bv.private_name(rel) else bv.safe_text(rel, None))
     if args.format == "json":
         out = {"path": shown, "status": status, "findings": [f.to_dict() for f in findings]}
         if note is not None:

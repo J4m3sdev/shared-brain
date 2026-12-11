@@ -180,7 +180,8 @@ class SingleFileConfigPathTests(TempDirCase):
                            "intake/proposals/" + PROPOSAL_NAME: PROPOSAL})
         found = validate_single_file(self.vault / "intake" / "proposals" / PROPOSAL_NAME)
         config_paths = {f.path for f in found if f.rule == "config-json"}
-        self.assertEqual(config_paths, {(self.vault / "_meta/publisher-config.json").as_posix()})
+        # vault-relative, like every finding path (the folders above are never shown)
+        self.assertEqual(config_paths, {"_meta/publisher-config.json"})
 
 
 if __name__ == "__main__":

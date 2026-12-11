@@ -70,6 +70,17 @@ def shown_path(path: str) -> str:
     return (safe_text(folder) + "/" if folder and not private_name(folder) else "") + REDACTED
 
 
+def shown_arg(path) -> str:
+    """A command-line path for a message: as given (escaped) when private_name finds
+    nothing in it, else only its last part after '.../' ((redacted) when that matches
+    too), so a home folder such as /Users/<name> is never echoed."""
+    path = os.fspath(path)
+    if not private_name(path):
+        return safe_text(path)
+    base = os.path.basename(os.path.normpath(path))
+    return ".../" + (safe_text(base) if base and not private_name(base) else REDACTED)
+
+
 _UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 MAX_FILE_BYTES = 1024 * 1024  # 1 MiB: larger files are reported and never read in full
@@ -865,6 +876,8 @@ def name_privacy_hits(value: str, any_case: bool = False) -> set[str]:
     dated file name, that a pattern needing a token start would miss in the whole
     string. any_case also tries every pattern ignoring case (for a lowercase slug)."""
     hits = {name for _, name in scan_privacy(value, windows=True)}
+    if value[-3:].lower() == ".md":  # a host name right before .md is still one
+        hits.update(name for _, name in scan_privacy(value[:-3], windows=True))
     if any_case:
         hits.update(name for name, regex in _ANY_CASE if regex.search(value))
     tokens = (_ANY_CASE_TOKENS if any_case
@@ -2254,6 +2267,15 @@ def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
 
     body_lines = body.split("\n")
     sections, duplicates = _sections(body_lines, body_line)
+    in_fence = _fence_flags(body_lines)
+    for i, line in enumerate(body_lines):
+        heading = None if in_fence[i] else atx_heading(line)
+        if heading is not None and heading[0] == 2 and "](" in heading[1]:
+            # A linked section title: the link may hide that it repeats a section (as
+            # [Claims & Provenance](...) would). Refused, never parsed for equivalence.
+            findings.append(Finding(path, body_line + i, "ambiguous-heading",
+                                    "a '## ' section title with a link; write it as plain"
+                                    " text"))
     for ln, _ in duplicates:
         findings.append(Finding(
             path, ln, "duplicate-section", "a '## ' section with this title appears again"
@@ -2590,7 +2612,9 @@ def _link_tail_end(line: str, i: int) -> int | None:
     """The index after the ')' that closes the link destination and optional title
     starting at line[i] (right after '](') as CommonMark reads them: a '<...>'
     destination, or one with backslash escapes and balanced parentheses, then
-    whitespace and a "...", '...' or (...) title. None when there is no such ')'."""
+    whitespace and a "...", '...' or (...) title. None when there is no such ')', and
+    when anything is not plain CommonMark: a title right after the destination with no
+    whitespace before it, or an unescaped '(' in a (...) title."""
     n = len(line)
     j = i
     while j < n and line[j] in " \t":
@@ -2617,12 +2641,17 @@ def _link_tail_end(line: str, i: int) -> int | None:
             j += 1
         if depth:
             return None
+    gap = j
     while j < n and line[j] in " \t":
         j += 1
     if j < n and line[j] in "\"'(":
+        if j == gap:
+            return None  # a title must be separated from the destination
         close = ")" if line[j] == "(" else line[j]
         j += 1
         while j < n and line[j] != close:
+            if close == ")" and line[j] == "(":
+                return None  # not a (...) title, so not a link
             j += 2 if line[j] == "\\" else 1
         j += 1
         while j < n and line[j] in " \t":
@@ -2638,7 +2667,10 @@ def _mask_spans(line: str) -> tuple[str, bool]:
     (masked, ambiguous). ambiguous is True when a '](' has no '[' before it on this line
     (the link text may have started on an earlier line) or its destination or title does
     not close on this line (it may go on in the next one): the rest of the line from
-    that '](' is then left as it is, unmasked, so nothing in it can be hidden."""
+    that '](' is then left as it is, unmasked, so nothing in it can be hidden. The same
+    goes for a link or autolink inside link text (CommonMark has no nested links, so the
+    outer '[...]' is not a link): fail closed rather than guess which one wins. An
+    autolink outside link text is skipped whole (its backticks open nothing)."""
     if "`" not in line and "](" not in line:
         return line, False
     runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(line)]
@@ -2662,12 +2694,16 @@ def _mask_spans(line: str) -> tuple[str, bool]:
                 i = close
             else:
                 i = end  # no closing run: literal backticks
+        elif c == "<" and (auto := _AUTOLINK_RE.match(line, i)):
+            if openers:
+                return "".join(chars[:i]) + line[i:], True
+            i = auto.end()
         elif c == "[":
             openers += 1
             i += 1
         elif c == "]" and line.startswith("](", i):
             tail = _link_tail_end(line, i + 2) if openers else None
-            if tail is None:
+            if tail is None or openers > 1:
                 return "".join(chars[:i]) + line[i:], True
             openers -= 1
             i = tail
@@ -2679,19 +2715,24 @@ def _mask_spans(line: str) -> tuple[str, bool]:
 
 
 def _mask_markup_line(line: str) -> tuple[str, bool]:
-    """_mask_spans for the hidden-markup checks; on a line with '|' (a table row, where
-    GFM splits cells before reading code spans) each cell is masked on its own. Returns
-    (masked, ambiguous) as _mask_spans does."""
+    """_mask_spans for the hidden-markup checks. A line with '|' may be a table row
+    (GFM splits cells before reading code spans, so each cell is masked on its own) or
+    prose (a list item, say, where '|' is plain text): it is masked both ways and only
+    what both readings mask stays masked. Returns (masked, ambiguous) as _mask_spans
+    does."""
+    whole, ambiguous = _mask_spans(line)
     if "|" not in line:
-        return _mask_spans(line)
-    out, start, ambiguous = [], 0, False
+        return whole, ambiguous
+    out, start = [], 0
     for m in [*_CELL_PIPE_RE.finditer(line), None]:
         cell, more = _mask_spans(line[start:m.start() if m else len(line)])
         out.append(cell + ("|" if m else ""))
         ambiguous = ambiguous or more
         if m:
             start = m.end()
-    return "".join(out), ambiguous
+    cells = "".join(out)
+    return "".join(a if a == b else c for a, b, c in zip(whole, cells, line,
+                                                         strict=True)), ambiguous
 
 
 def _code_lines(lines: list[str]) -> list[bool]:
@@ -2901,7 +2942,7 @@ def _validate_vault(root: VaultRoot) -> list[Finding]:
     for paths in events.values():
         for rel in paths:
             findings += [Finding(rel, 1, "duplicate-event-id",
-                                 f"event_id is also used by {other}")
+                                 f"event_id is also used by {shown_path(other)}")
                          for other in sorted(set(paths)) if other != rel]
     return sort_findings(findings)
 
@@ -2994,7 +3035,7 @@ def validate_single_file(path) -> list[Finding]:
     is_intake = _is_intake(os.path.basename(folder)) and name not in _INTAKE_SPECIAL
     if not (is_proposal or is_intake):
         raise UsageError(
-            f"{safe_text(given)}: only intake notes and proposals can be validated alone; "
+            f"{shown_arg(given)}: only intake notes and proposals can be validated alone; "
             "pass the vault folder instead"
         )
     grand = os.path.dirname(folder)
@@ -3002,44 +3043,41 @@ def validate_single_file(path) -> list[Finding]:
         root = grand
     else:
         root = os.path.dirname(grand) if _is_intake(os.path.basename(grand)) else None
+    # Findings name the file relative to its vault (intake/x.md, intake/proposals/x.md;
+    # proposals/x.md outside one): the folders above, a home folder say, never show.
+    shown = os.path.relpath(norm, root or os.path.dirname(folder)).replace(os.sep, "/")
     link = _symlink_below(root or folder, [original, norm])
     if link:
-        shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
-        return [symlink_finding(shown_link, link == root)]
+        if link == (root or folder):
+            return [symlink_finding(shown_arg(link), link == root)]
+        rel_link = os.path.relpath(link, root or os.path.dirname(folder))
+        return [symlink_finding(rel_link.replace(os.sep, "/"), False)]
     if root is None:
-        text, problems = _read_text_nofollow(norm, given)
+        text, problems = _read_text_nofollow(norm, shown)
         if text is None:
             return problems
         if is_intake:
-            return validate_intake_file(given, text, load_schema("intake"))
-        return validate_proposal_file(given, text, load_schema("proposal"))
+            return validate_intake_file(shown, text, load_schema("intake"))
+        return validate_proposal_file(shown, text, load_schema("proposal"))
     try:
         handle = VaultRoot(root)  # opened once; every later step goes through it
     except OSError:
-        return [Finding(given, 1, "file-error",
+        return [Finding(shown, 1, "file-error",
                         "the vault folder could not be opened safely; not read")]
     with handle:
-        return _single_file_in_root(given, norm, handle, is_intake)
+        return _single_file_in_root(shown, handle, is_intake)
 
 
-def _single_file_in_root(given: str, norm: str, root: VaultRoot,
-                         is_intake: bool) -> list[Finding]:
-    rel = os.path.relpath(norm, root.path).replace(os.sep, "/")
-    text, problems = _read_text_nofollow(rel, given, root)
+def _single_file_in_root(rel: str, root: VaultRoot, is_intake: bool) -> list[Finding]:
+    text, problems = _read_text_nofollow(rel, rel, root)
     if text is None:
         return problems
     if is_intake:
-        return validate_intake_file(given, text, load_schema("intake"))
+        return validate_intake_file(rel, text, load_schema("intake"))
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
-    findings += missing
-    # Show config paths the way vault runs do: relative to the root as the user wrote it.
-    shown_root = os.path.normpath(os.path.join(os.path.dirname(os.path.normpath(given)),
-                                               os.pardir, os.pardir))
-    if shown_root != os.curdir:
-        findings = [replace(f, path=Path(shown_root, f.path).as_posix()) for f in findings]
-    return findings + validate_proposal_file(
-        given, text, load_schema("proposal"), config, root
+    return findings + missing + validate_proposal_file(
+        rel, text, load_schema("proposal"), config, root
     )
 
 
@@ -3075,23 +3113,25 @@ def _main(argv) -> int:
     except SystemExit as e:
         return int(e.code or 0)
 
+    # Findings name files relative to the vault (projects/x.md), whatever path was
+    # given: the folders above it (a home folder, say) are never part of the output,
+    # and the privacy check of each shown path sees only the vault's own part.
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [symlink_finding(args.path, target.is_dir())]
+            findings = [symlink_finding(shown_arg(args.path), target.is_dir())]
         elif target.is_dir():
             link = vault_root_symlink(args.path)
-            findings = [symlink_finding(link, True)] if link else [
-                replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
-            ]
+            findings = ([symlink_finding(shown_arg(link), True)] if link
+                        else validate_vault(target))
         elif target.is_file():
             findings = validate_single_file(target)
         elif os.path.lexists(target):
-            findings = [Finding(args.path, 1, "file-error",
+            findings = [Finding(shown_arg(args.path), 1, "file-error",
                                 "not a regular file or folder (a pipe, socket or device);"
                                 " not read")]
         else:
-            raise UsageError(f"no such file or directory: {safe_text(args.path)}")
+            raise UsageError(f"no such file or directory: {shown_arg(args.path)}")
     except UsageError as e:
         _emit(f"brain_validate: {e}", sys.stderr)
         return 2

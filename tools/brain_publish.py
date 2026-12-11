@@ -191,6 +191,24 @@ def _recordable_path(path: str) -> str | None:
     return None
 
 
+def _path_ref(path: str) -> str:
+    """sha256 of a proposal path: recorded (proposal_ref) in place of a path that is
+    recorded as null, so the record still names its file without showing the name."""
+    return _sha256(os.fsencode(path))
+
+
+def _file_key(path: str) -> str:
+    """How a ledger record names the proposal file at path: its recordable path, else
+    its proposal_ref (a path is never 64 hex digits, so the two cannot meet)."""
+    shown = _recordable_path(path)
+    return shown if shown is not None else _path_ref(path)
+
+
+def _record_key(record: dict) -> str | None:
+    """The _file_key a ledger record names (None: an old record with neither)."""
+    return record["proposal_path"] or record.get("proposal_ref")
+
+
 def _cell(value) -> str:
     """One receipts table cell: REDACTED for anything private (bv.private_name, which
     also refuses a non-string or an over-long value), with control characters and '|'
@@ -239,11 +257,13 @@ def _read_all(fd: int, limit: int) -> bytes | None:
 def _open_dirs(root: bv.VaultRoot, parts: list[str], created: list | None = None) -> int:
     """Descriptor of the folder at parts below root, each step opened with O_NOFOLLOW.
     With created, missing folders are made: right before each mkdir() the folder it is
-    made in must still be the one reached from the root (_reachable), and right after it
-    (path, (st_dev, st_ino) from an lstat, a dup of the parent's descriptor) is appended
-    to created before the new folder is opened, so a rollback can remove the very
-    folder it made even when opening it fails. The opened folder must be that folder
-    and still be reached from the root; else Outcome(apply_failed, target-moved)."""
+    made in must still be the one reached from the root (_reachable), and the parent's
+    descriptor is duplicated before it, so nothing after the mkdir() can fail before
+    (path, None, that dup) is appended to created; the lstat identity replaces None
+    right after. A rollback then removes the very folder it made, even when opening it
+    fails, and reports one whose identity could not be read (rollback-conflict). The
+    opened folder must be that folder and still be reached from the root; else
+    Outcome(apply_failed, target-moved)."""
     fd = os.dup(root.fd)
     try:
         for i, part in enumerate(parts):
@@ -254,9 +274,15 @@ def _open_dirs(root: bv.VaultRoot, parts: list[str], created: list | None = None
                     raise
                 if not _reachable(root, parts[:i], fd):
                     raise Outcome("apply_failed", [("target-moved", None)]) from None
-                os.mkdir(part, 0o755, dir_fd=fd)
+                parent = os.dup(fd)
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except BaseException:
+                    os.close(parent)
+                    raise
+                created.append(("/".join(parts[:i + 1]), None, parent))
                 made = _ident(os.stat(part, dir_fd=fd, follow_symlinks=False))
-                created.append(("/".join(parts[:i + 1]), made, os.dup(fd)))
+                created[-1] = (created[-1][0], made, parent)
                 nxt = os.open(part, bv._DIR_FLAGS, dir_fd=fd)
                 if (_ident(os.fstat(nxt)) != made
                         or not _reachable(root, parts[:i + 1], nxt)):
@@ -352,7 +378,8 @@ class Dirs:
     def __init__(self, root: bv.VaultRoot):
         self.root = root
         self.fds: dict[tuple[str, ...], int] = {}
-        self.created: list[tuple[str, tuple[int, int], int]] = []  # path, ident, parent fd
+        # path, ident (None until read), parent fd
+        self.created: list[tuple[str, tuple[int, int] | None, int]] = []
 
     def get(self, parts: tuple[str, ...], create: bool = False) -> int | None:
         """The folder's descriptor; None when it does not exist (and create is False)."""
@@ -599,6 +626,9 @@ class Journal:
                 problems.append(self._save_original(entry))
         for rel, made, parent in reversed(self.dirs.created):
             _, name = _split(rel)
+            if made is None:  # made, but its identity could not be read: left alone
+                problems.append((rel, "rollback-conflict"))
+                continue
             try:
                 try:
                     now = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -660,19 +690,22 @@ def _read_rel(root: bv.VaultRoot, rel: str) -> tuple[bytes | None, int | None, t
 
 
 def write_file(root: bv.VaultRoot, rel: str, data: bytes, expect: bytes | None) -> None:
-    """Replace (or create) one file outside a transaction (status lines, receipts): only
-    while it still holds exactly expect (None: absent). Raises Outcome or OSError."""
-    dirs = Dirs(root)
+    """Replace (or create) one file outside a proposal's transaction (status lines,
+    receipts): only while it still holds exactly expect (None: absent). It is a
+    one-file Journal, so a failed write is rolled back like any other: the original
+    stays at rel, or (when something else is there now) is kept in a
+    _meta/rollback-*.orig file. Raises Outcome or OSError, or RollbackFailed when the
+    rollback left rel alone."""
+    journal = Journal(root)
     try:
-        folder, name = _split(rel)
-        current, mode, ident = _read_at(dirs.get(folder), name)
-        if current != expect:
-            raise Outcome("stale_hash", [("target-changed", None)])
-        if current != data:
-            _install(dirs, rel, data, mode, None if current is None else (current, ident),
-                     lambda *_: None)
+        journal.write(rel, data, expect=expect)
+    except BaseException:
+        problems = journal.rollback()
+        if problems:
+            raise RollbackFailed(problems) from None
+        raise
     finally:
-        dirs.close()
+        journal.close()
 
 
 # --------------------------------------------------------------------------
@@ -1046,22 +1079,26 @@ def render_index(root: bv.VaultRoot, category: str) -> bytes:
     return (head + ("".join(e + "\n" for e in entries) or "\n")).encode("utf-8")
 
 
-def render_receipts(records: list[dict], limit: int = RECEIPTS_MAX_BYTES) -> bytes:
+def render_receipts(records: list[dict], limit: int = RECEIPTS_MAX_BYTES,
+                    trusted: set[int] | None = None) -> bytes:
     """intake/RECEIPTS.md from the ledger: one row per intake event, the first applied
-    record for it, else its latest record; rows sorted by intake path and event id. Every
+    record for it, else its latest record; rows sorted by intake path and event id. With
+    trusted (indexes of applied records bound to their files), any other applied record
+    is only a latest record, so a later held one is shown instead. Every
     cell goes through _cell (a private value, even in an old ledger record, is shown as
     REDACTED) and a long note is cut, so no row comes near the validator's line limit.
     When the rows would pass limit bytes, the rows of the oldest records are left out
     (the ledger keeps them all) and a line says how many."""
-    chosen: dict[str, tuple[int, dict, dict]] = {}
+    chosen: dict[str, tuple[int, dict, dict, bool]] = {}
     for n, record in enumerate(records):
+        applied = record["status"] == "applied" and (trusted is None or n in trusted)
         for event in record.get("events", []):
             key = event["event_id"]
             held = chosen.get(key)
-            if held is None or held[1]["status"] != "applied":
-                chosen[key] = (n, record, event)
+            if held is None or not held[3]:
+                chosen[key] = (n, record, event, applied)
     rows = []
-    for n, record, event in chosen.values():
+    for n, record, event, _ in chosen.values():
         note = ", ".join(_cell(rule) for rule in record.get("rules", []))
         if record.get("approved_by"):
             note = ("approved by " + _cell(record["approved_by"]) + ("; " + note if note else ""))
@@ -1096,7 +1133,7 @@ _RULE_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _PROPOSAL_PATH_RE = re.compile(r"intake/proposals/[^/\\]+\.md")
 RECORD_KEYS = {"ts", "proposal_id", "proposal_path", "status", "ops", "rules", "events"}
-RECORD_OPTIONAL = {"proposal_sha256", "approved_by"}
+RECORD_OPTIONAL = {"proposal_sha256", "approved_by", "proposal_ref"}
 
 
 def _valid_event(event) -> bool:
@@ -1129,6 +1166,9 @@ def _valid_record(record) -> bool:
             and (pid is None or _slug(pid) == pid)
             and (path is None or (isinstance(path, str) and _recordable_path(path) == path))
             and (sha is None or (isinstance(sha, str) and bool(_HEX64_RE.fullmatch(sha))))
+            and ("proposal_ref" not in record or (
+                path is None and isinstance(record["proposal_ref"], str)
+                and bool(_HEX64_RE.fullmatch(record["proposal_ref"]))))
             and record["status"] in STATUSES
             and type(record["ops"]) is int and record["ops"] >= 0
             and isinstance(record["rules"], list)
@@ -1318,10 +1358,12 @@ class Publisher:
         # Filled by note_applied_files from the applied records bound to their files.
         self.applied_ids: set[str] = set()
         self.applied_events: set[str] = set()
-        self.bound_shas: set[str] = set()
+        self.bound: set[tuple[str, str]] = set()  # (path, sha256) of bound applied files
+        self.trusted: set[int] = set()  # ledger indexes of bound (and new) applied records
         self.unrecorded_ids: set[str] = set()
         self.unrecorded_events: set[str] = set()
         self.unbound_files: dict[str, list] = {}  # status: applied file -> rules ([]: valid)
+        self.rollback_problems: list = []  # set by record when a status write was undone
 
     # -- discovery ----------------------------------------------------------
 
@@ -1362,25 +1404,35 @@ class Publisher:
 
     def note_applied_files(self, loaded: list[Loaded]) -> None:
         """Bind the ledger's applied records to the proposal files. A record counts for
-        duplicate detection only when its proposal_path holds a status: applied file
-        whose bytes hash to its proposal_sha256 and whose own proposal_id, events and
-        operation count are the record's; a record that names such a file but disagrees
-        with it refuses the run (ledger-invalid). A record whose file is gone or changed
-        cannot be checked: its proposal_id and events are not trusted as applied, and
-        another proposal sharing any of them is held for a human
+        duplicate detection only when its file (proposal_path, or proposal_ref for a
+        path recorded as null) holds a status: applied file whose bytes hash to its
+        proposal_sha256, whose own proposal_id, events and operation count are the
+        record's, and which is itself a valid proposal (the validator finds nothing,
+        and none of the publisher's own static rules apply); a record that names such a
+        file but disagrees with it refuses the run (ledger-invalid). A record whose file
+        is gone, changed or invalid cannot be trusted: its proposal_id and events are not
+        taken as applied, and another proposal sharing any of them is held for a human
         (hold-unrecorded-applied), never skipped.
 
         A status: applied file that no applied record is bound to (a crash between the
-        commit and its receipt, or a status that was simply typed in) is never trusted
-        as applied either: when it is a fully valid proposal (the validator finds
-        nothing, and none of the publisher's own static rules apply), its proposal_id
-        and events are noted the same way; either way it is reported on every run
-        (process) and never skipped silently."""
-        files = {item.rel: item for item in loaded if item.raw is not None}
-        for record in self.records:
+        commit and its receipt, a status that was simply typed in, or a copy under
+        another name) is never trusted as applied either: when it is a fully valid
+        proposal, its proposal_id and events are noted the same way; either way it is
+        reported on every run (process) and never skipped silently."""
+        rules_of: dict[str, list] = {}
+
+        def rules(item: Loaded) -> list:
+            if item.rel not in rules_of:
+                rules_of[item.rel] = item.rules or (_op_rules(bv.validate_proposal_file(
+                    item.rel, item.text, self.schema, self.config, self.root))
+                    + _static_rules(operations_of(item.text)))
+            return rules_of[item.rel]
+
+        files = {_file_key(item.rel): item for item in loaded if item.raw is not None}
+        for n, record in enumerate(self.records):
             if record["status"] != "applied":
                 continue
-            item = files.get(record["proposal_path"])
+            item = files.get(_record_key(record))
             sha = record["proposal_sha256"]
             if item is not None and _sha256(item.raw) == sha:
                 ops = operations_of(item.text) if item.text is not None else None
@@ -1389,25 +1441,23 @@ class Publisher:
                         or recorded_events(item.data) != record["events"]
                         or ops is None or len(ops) != record["ops"]):
                     raise Fatal([_finding("ledger-invalid", "an applied ledger record does"
-                                          " not match its proposal file",
-                                          record["proposal_path"])])
-                self.bound_shas.add(sha)
-                if record["proposal_id"] is not None:
-                    self.applied_ids.add(record["proposal_id"])
-                self.applied_events.update(e["event_id"] for e in record["events"])
-            else:
-                if record["proposal_id"] is not None:
-                    self.unrecorded_ids.add(record["proposal_id"])
-                self.unrecorded_events.update(e["event_id"] for e in record["events"])
+                                          " not match its proposal file", item.rel)])
+                if not rules(item):
+                    self.bound.add((item.rel, sha))
+                    self.trusted.add(n)
+                    if record["proposal_id"] is not None:
+                        self.applied_ids.add(record["proposal_id"])
+                    self.applied_events.update(e["event_id"] for e in record["events"])
+                    continue
+            if record["proposal_id"] is not None:
+                self.unrecorded_ids.add(record["proposal_id"])
+            self.unrecorded_events.update(e["event_id"] for e in record["events"])
         for item in loaded:
             if (item.data is None or item.data.get("status") != "applied"
-                    or _sha256(item.raw) in self.bound_shas):
+                    or (item.rel, _sha256(item.raw)) in self.bound):
                 continue
-            rules = item.rules or (_op_rules(bv.validate_proposal_file(
-                item.rel, item.text, self.schema, self.config, self.root))
-                + _static_rules(operations_of(item.text)))
-            self.unbound_files[item.rel] = rules
-            if not rules:
+            self.unbound_files[item.rel] = rules(item)
+            if not rules(item):
                 self.unrecorded_ids.add(item.data["proposal_id"])
                 self.unrecorded_events.update(_event_ids(item.data))
 
@@ -1417,13 +1467,15 @@ class Publisher:
 
     def was_held(self, rel: str, pid) -> bool:
         """True when a held receipt exists for this proposal file or proposal_id."""
-        return any(r["status"] == "held" and (r["proposal_path"] == rel or (
+        key = _file_key(rel)
+        return any(r["status"] == "held" and (_record_key(r) == key or (
             r["proposal_id"] is not None and r["proposal_id"] == pid)) for r in self.records)
 
     def last_held_sha(self, rel: str) -> str | None:
         """proposal_sha256 of the newest held record for this proposal file."""
+        key = _file_key(rel)
         for record in reversed(self.records):
-            if record["proposal_path"] == rel and record["status"] == "held":
+            if _record_key(record) == key and record["status"] == "held":
                 return record.get("proposal_sha256")
         return None
 
@@ -1612,11 +1664,10 @@ class Publisher:
             return
         rules = [rule for rule, _ in result.rules]
         path = _recordable_path(result.path)
-        last = next((r for r in reversed(self.records)
-                     if (path is not None and r["proposal_path"] == path)
-                     or (path is None and result.sha is not None
-                         and r.get("proposal_sha256") == result.sha)), None)
+        key = _file_key(result.path)
+        last = next((r for r in reversed(self.records) if _record_key(r) == key), None)
         final = result.final_sha if result.status == "applied" else result.sha
+        lost = None
         if result.status != "applied" and item.text is not None:
             # Tried on every run, also when the result repeats the last receipt: a status
             # that could not be written before (status-not-updated) is written now.
@@ -1629,7 +1680,13 @@ class Publisher:
                 final = _sha256(data)
             except (OSError, Outcome):
                 rules.append("status-not-updated")
-        if (result.status != "applied" and last is not None
+            except RollbackFailed as e:
+                # The proposal file is not what this run left there: never a plain
+                # result. Recorded, then the run stops with the rollback findings.
+                rules.append("status-not-updated")
+                result.rules.append(("status-not-updated", None))
+                lost = self.rollback_problems = e.problems
+        if (lost is None and result.status != "applied" and last is not None
                 and last.get("proposal_sha256") == result.sha
                 and (result.sha is not None or path is not None)
                 and last["status"] == result.status and last["rules"] == rules):
@@ -1637,12 +1694,19 @@ class Publisher:
         entry = {"ts": _now(), "proposal_id": result.proposal_id, "proposal_path": path,
                  "proposal_sha256": final, "status": result.status, "ops": result.ops,
                  "rules": rules, "events": result.events}
+        if path is None:
+            entry["proposal_ref"] = _path_ref(result.path)
         if result.approved_by is not None:
             entry["approved_by"] = result.approved_by
+        if result.status == "applied":
+            self.trusted.add(len(self.records))  # this run's own, verified commit
         try:
             append_ledger(self.root, entry)
         except LedgerNotSynced:
             self.records.append(entry)  # it is in the file, only its durability is unsure
+            raise
+        except BaseException:
+            self.trusted.discard(len(self.records))
             raise
         self.records.append(entry)
 
@@ -1651,7 +1715,7 @@ class Publisher:
         OSError."""
         if RECEIPTS not in self.config.get("publisher_generated", []):
             return
-        data = render_receipts(self.records)
+        data = render_receipts(self.records, trusted=self.trusted)
         original = _read_rel(self.root, RECEIPTS)[0]
         if original != data:
             write_file(self.root, RECEIPTS, data, expect=original)
@@ -1741,13 +1805,16 @@ ROLLBACK_MESSAGES = {
 def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
     results: list[Result] = []
     findings: list[bv.Finding] = []
+    def rollback_findings(problems: list) -> list[bv.Finding]:
+        return [_problem(rule, ROLLBACK_MESSAGES.get(rule, ROLLBACK_MESSAGES[""]), path)
+                for path, rule in problems]
+
     for item in loaded:
         try:
             result = publisher.process(item)
         except RollbackFailed as e:
             results.append(Result(item.rel, "apply_failed", rules=[("rollback-failed", None)]))
-            findings += [_problem(rule, ROLLBACK_MESSAGES.get(rule, ROLLBACK_MESSAGES[""]), path)
-                         for path, rule in e.problems]
+            findings += rollback_findings(e.problems)
             return results, findings  # the vault is not known to be consistent: stop
         if result is None:
             continue
@@ -1761,11 +1828,14 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
                                      f" ledger, but _meta/ could not be synced"
                                      f" ({_errno_name(e)}); it may not survive a crash. Run"
                                      " again to confirm it", LEDGER))
-            return results, findings
         except OSError as e:
             findings.append(_problem("ledger-write-failed", "the receipt could not be"
                                      f" written to the ledger ({_errno_name(e)}); the result"
                                      " above is not recorded", LEDGER))
+        # A status line write that was undone and left the proposal file changed: the
+        # vault is not known to be consistent, so the run stops here too.
+        findings += rollback_findings(publisher.rollback_problems)
+        if findings:
             return results, findings
     if not dry_run:
         try:
@@ -1773,6 +1843,8 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
         except (OSError, Outcome):
             findings.append(_problem("receipts-failed", "intake/RECEIPTS.md could not be"
                                      " written; the ledger has every receipt", RECEIPTS))
+        except RollbackFailed as e:
+            findings += rollback_findings(e.problems)
     return results, findings
 
 
