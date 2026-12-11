@@ -39,7 +39,7 @@ See [docs/concepts.md](docs/concepts.md) for the full model and [docs/privacy.md
 ```
 README.md            this file
 AGENTS.md            instructions for agents working on this repo
-docs/                concepts, specs, privacy rules
+docs/                concepts, intake and proposal specs, privacy rules
 vault-template/      the starter vault you copy
   AGENTS.md          the vault working agreement for agents
   CLAUDE.md          imports the agreement for Claude-based agents
@@ -52,17 +52,20 @@ vault-template/      the starter vault you copy
   intake/            create-only inbox, proposals, receipts
   projects/ people/ meetings/ decisions/ research/
   playbooks/ daily-notes/ content-ideas/
+schemas/             JSON Schemas for intake and proposal frontmatter
 tools/               stdlib-only Python tools (validator)
+tests/               unittest suite and fixtures
 ```
 
 ## Quickstart
 
 ```sh
-cp -R vault-template ~/my-brain          # or any folder you open in Obsidian
-python3 tools/brain_validate.py vault-template
+python3 tools/brain_validate.py vault-template   # check the template itself
+cp -R vault-template ~/my-brain                  # or any folder you open in Obsidian
+python3 tools/brain_validate.py ~/my-brain --strict
 ```
 
-Requires Python 3.10+ and nothing else. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
+Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable output. Exit code 0 means clean, 1 means findings, 2 means a usage error. The formats are specified in [docs/intake-spec.md](docs/intake-spec.md) and [docs/proposal-spec.md](docs/proposal-spec.md). Run the tests with `python3 -m unittest discover -s tests`. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
 
 ## Status
 
