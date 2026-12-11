@@ -1,15 +1,22 @@
 """Fix round D4: CI guards and docs that match the validator."""
 
 import ast
+import contextlib
+import io
+import os
 import re
+import shlex
 import unittest
 from pathlib import Path
 
 import _util  # noqa: F401
+import brain_new_intake
 from brain_validate import PRIVACY_PATTERNS
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = (ROOT / "tools" / "brain_validate.py").read_text(encoding="utf-8")
+GENERATOR = (ROOT / "tools" / "brain_new_intake.py").read_text(encoding="utf-8")
+INTAKE_SPEC = (ROOT / "docs" / "intake-spec.md").read_text(encoding="utf-8")
 CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 SPECS = "\n".join((ROOT / "docs" / name).read_text(encoding="utf-8")
                   for name in ("intake-spec.md", "proposal-spec.md"))
@@ -18,11 +25,13 @@ TEST_COMMAND = "python3 -m unittest discover -s tests"
 BARE_SENTENCE = "Bare `python3 -m unittest` discovers no tests in this layout."
 
 
-def emitted_rules():
-    """Rule ids passed to Finding(...) as a constant, plus ("rule", message) tuples."""
+def emitted_rules(source=SOURCE):
+    """Rule ids passed to Finding(...) or bv.Finding(...) as a constant, plus
+    ("rule", message) tuples."""
     rules = set()
-    for node in ast.walk(ast.parse(SOURCE)):
-        name = getattr(getattr(node, "func", None), "id", None)
+    for node in ast.walk(ast.parse(source)):
+        func = getattr(node, "func", None)
+        name = getattr(func, "id", None) or getattr(func, "attr", None)
         if (isinstance(node, ast.Call) and name == "Finding"
                 and len(node.args) >= 3 and isinstance(node.args[2], ast.Constant)):
             rules.add(node.args[2].value)
@@ -50,9 +59,16 @@ def documented_rules():
     return rules
 
 
+def generator_documented_rules():
+    """First-column rule ids of the '### Generator rule ids' table in intake-spec.md."""
+    section = INTAKE_SPEC.split("### Generator rule ids\n", 1)[1].split("\n## ", 1)[0]
+    return set(re.findall(r"^\| `([a-z0-9-]+)` \|", section, re.M))
+
+
 def doc_files():
     files = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "AGENTS.md"]
     files += sorted((ROOT / "docs").glob("*.md")) + sorted((ROOT / "vault-template").rglob("*.md"))
+    files += sorted((ROOT / "skill").rglob("*.md")) + sorted((ROOT / "curator").rglob("*.md"))
     return files
 
 
@@ -96,6 +112,17 @@ class DocsTests(unittest.TestCase):
             with self.subTest(privacy=pattern.name):
                 self.assertIn("`" + pattern.name + "`", SPECS)
 
+    def test_every_generator_rule_is_documented(self):
+        generator = emitted_rules(GENERATOR)
+        self.assertIn("intake-missing", generator)
+        own = generator_documented_rules()
+        for rule in sorted(generator):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, documented_rules() | own)
+        for rule in sorted(own):
+            with self.subTest(documented=rule):
+                self.assertIn(rule, generator)
+
     def test_every_documented_rule_exists(self):
         emitted = emitted_rules() | {"privacy-<name>"}
         for rule in sorted(documented_rules()):
@@ -125,12 +152,45 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("0 means clean", readme)
 
     def test_template_status_notes(self):
+        # Reversed in slice 2: the status no longer says only the validator exists.
         for name in ("README.md", "START HERE.md"):
             with self.subTest(name=name):
                 text = (ROOT / "vault-template" / name).read_text(encoding="utf-8")
                 status = text.split("## Status\n", 1)[1]
-                self.assertIn("slice 1 only the validator exists", status)
-                self.assertIn("accumulate in `intake/`", status)
+                self.assertNotIn("only the validator exists", status)
+                for piece in ("`tools/brain_new_intake.py`", "`skill/brain/SKILL.md`",
+                              "`curator/CURATOR.md`", "The publisher does not yet",
+                              "accumulate in `intake/`"):
+                    self.assertIn(piece, status)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        status = readme.split("## Status\n", 1)[1].split("\n## ", 1)[0]
+        for piece in ("slice 3", "`tools/brain_publish.py`", "slice 4", "not built yet"):
+            self.assertIn(piece, status)
+        self.assertIn("## Submit a note", readme)
+
+    def test_hash_values_are_quoted(self):
+        rule = "an all-digit hash would otherwise parse as an integer"
+        self.assertIn(rule, (ROOT / "curator" / "CURATOR.md").read_text(encoding="utf-8"))
+        self.assertIn("would otherwise parse as an integer", SPECS)
+        proposals = [ROOT / "curator" / "proposal-template.md"]
+        proposals += sorted((ROOT / "examples").rglob("proposals/*.md"))
+        for path in proposals:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.name):
+                self.assertTrue(re.search(r"source_sha256: ", text))
+                self.assertFalse(re.search(r"source_sha256: [0-9a-f]", text))
+
+    def test_ci_generator_dry_run(self):
+        line = next(line for line in CI.splitlines() if "brain_new_intake.py" in line)
+        argv = shlex.split(line.split("run: ", 1)[1])
+        self.assertEqual(argv[:2], ["python3", "tools/brain_new_intake.py"])
+        self.assertIn("--dry-run", argv)
+        args = argv[2:]
+        args[args.index("--vault") + 1] = str(ROOT / args[args.index("--vault") + 1])
+        before = sorted(os.listdir(ROOT / "vault-template" / "intake"))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(brain_new_intake.main(args), 0)
+        self.assertEqual(sorted(os.listdir(ROOT / "vault-template" / "intake")), before)
 
     def test_removed_claims_stay_removed(self):
         self.assertNotIn("Only a vault with no config file at all skips", SPECS)

@@ -1,8 +1,8 @@
 # Curator
 
 System prompt and checklist for the curator agent. The curator turns intake notes into
-proposals in `intake/proposals/`. It never edits notes itself; the publisher (planned, not
-built yet) applies proposals. The formats are in `docs/intake-spec.md`, `docs/proposal-spec.md`
+proposals in `intake/proposals/`. It never edits notes itself; the publisher (planned for slice 3, not
+built yet) applies proposals, so until then a human applies them. The formats are in `docs/intake-spec.md`, `docs/proposal-spec.md`
 and `schemas/proposal.schema.json`; when this file and those disagree, those win.
 
 ## System prompt
@@ -63,7 +63,8 @@ Proposal statuses: `pending`, `applied`, `held`, `rejected`.
     `proposal_id` is a slug equal to the frontmatter field. Start from
     `curator/proposal-template.md`. Required: the seven frontmatter fields, a
     `## Claims & Provenance` table with the seven columns, a `## Operations` section with
-    exactly one `json` block, and `## Review Holds` for `review_hold`. Quote hash values in
-    the frontmatter so an all-digit hash stays a string. No HTML comments or other raw HTML.
+    exactly one `json` block, and `## Review Holds` for `review_hold`. Hash values in the
+    frontmatter must be quoted: an all-digit hash would otherwise parse as an integer.
+    No HTML comments or other raw HTML.
 11. **Validate.** Run `python3 tools/brain_validate.py <vault> --strict` and fix every finding
     (errors and warnings) before you finish.

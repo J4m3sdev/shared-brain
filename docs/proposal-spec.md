@@ -30,8 +30,10 @@ Uses the YAML subset described in [intake-spec.md](intake-spec.md#supported-yaml
 source_events:
   - event_id: 0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f
     intake_path: intake/2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md
-    source_sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    source_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 ```
+
+Quote hash values in the frontmatter. A 64-character hash made only of digits would otherwise parse as an integer and fail the schema; quoting is always safe.
 
 ## Body sections
 

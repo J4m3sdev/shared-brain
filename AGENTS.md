@@ -2,6 +2,12 @@
 
 This repo is `shared-brain`: a starter Markdown vault (`vault-template/`), docs (`docs/`), and small stdlib-only Python tools (`tools/`) for a file-based shared memory used by many AI agents.
 
+## Layout
+
+- `tools/brain_validate.py`: the validator. `tools/brain_new_intake.py`: writes one intake note, create-only, refusing anything the validator would flag.
+- `skill/`: the portable agent skill (`skill/brain/SKILL.md`) and per-host setup notes. `curator/`: the curator prompt and checklist (`CURATOR.md`) and a starter proposal.
+- `schemas/`, `docs/`, `vault-template/`, `examples/vault-sample/`, and `tests/` (one `test_*.py` per area; `tests/_util.py` puts `tools/` on the import path).
+
 ## Run checks
 
 ```sh

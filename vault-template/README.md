@@ -12,4 +12,4 @@ Agents never edit notes. They create intake notes in `intake/` (format in `intak
 
 ## Status
 
-In slice 1 only the validator exists. The curator and the publisher are planned, not built: intake notes simply accumulate in `intake/` until a curator is wired up, and nothing applies proposals yet.
+The validator, the intake note generator (`tools/brain_new_intake.py` in the shared-brain repo), the agent skill (`skill/brain/SKILL.md`) and the curator prompt (`curator/CURATOR.md`) exist. The publisher does not yet: proposals in `intake/proposals/` wait for a human to apply them (or for the publisher, planned for slice 3), and until a curator is run, intake notes simply accumulate in `intake/`.

@@ -53,9 +53,11 @@ vault-template/      the starter vault you copy
   projects/ people/ meetings/ decisions/ research/
   playbooks/ daily-notes/ content-ideas/
 schemas/             JSON Schemas for intake and proposal frontmatter
-tools/               stdlib-only Python tools (validator, intake note generator)
+tools/               stdlib-only Python tools
+  brain_validate.py    the validator
+  brain_new_intake.py  writes one valid intake note, create-only
 skill/               the portable `brain` skill (SKILL.md) and per-host setup notes
-curator/             curator system prompt and checklist, starter proposal
+curator/             curator prompt and checklist (CURATOR.md), starter proposal
 examples/
   vault-sample/       synthetic intake notes and proposals (auto_apply and review_hold)
 tests/               unittest suite and fixtures
@@ -69,11 +71,23 @@ cp -R vault-template ~/my-brain                  # or any folder you open in Obs
 python3 tools/brain_validate.py ~/my-brain --strict
 ```
 
-Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable output. Exit code 0 means no errors (warnings keep it 0 unless you pass `--strict`), 1 means errors were found (including a folder or file that could not be read), and 2 means a usage or internal error. The formats are specified in [docs/intake-spec.md](docs/intake-spec.md) and [docs/proposal-spec.md](docs/proposal-spec.md). Run the tests with `python3 -m unittest discover -s tests`. Bare `python3 -m unittest` discovers no tests in this layout. To see the intake flow end to end, read `examples/vault-sample/` and validate it with `python3 tools/brain_validate.py examples/vault-sample --strict`. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
+Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable output. Exit code 0 means no errors (warnings keep it 0 unless you pass `--strict`), 1 means errors were found (including a folder or file that could not be read), and 2 means a usage or internal error. The formats are specified in [docs/intake-spec.md](docs/intake-spec.md) and [docs/proposal-spec.md](docs/proposal-spec.md). Run the tests with `python3 -m unittest discover -s tests`. Bare `python3 -m unittest` discovers no tests in this layout. To see the intake flow end to end, read `examples/vault-sample/` and validate it with `python3 tools/brain_validate.py examples/vault-sample --strict`. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md` and at [skill/brain/SKILL.md](skill/brain/SKILL.md) (setup notes per host in `skill/`).
+
+## Submit a note
+
+An agent (or you) records something by creating one intake note:
+
+```sh
+python3 tools/brain_new_intake.py --vault ~/my-brain --agent coder \
+    --scope projects/example-acme-website --source "Launch checklist" \
+    --body "- Launch is set for 2026-02-10. (verified_direct, launch checklist)"
+```
+
+It writes `intake/YYYY-MM-DD-<uuid>-coder.md` only if the note passes every intake check (otherwise exit 1, nothing written), never overwrites, and is safe to retry with the same `--date` and `--event-id`. Add `--dry-run` to preview. Details: [docs/intake-spec.md](docs/intake-spec.md#creating-a-note-with-brain_new_intakepy). The curator follows [curator/CURATOR.md](curator/CURATOR.md) to turn intake notes into proposals.
 
 ## Status
 
-Slice 1 is in progress: the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 has started: `tools/brain_new_intake.py` creates one valid intake note, create-only (see [docs/intake-spec.md](docs/intake-spec.md#creating-a-note-with-brain_new_intakepy)); `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. Nothing runs the curator automatically yet. Still planned and **not built yet**: a curator runner, the publisher, a standalone repo-wide privacy lint, and the sync guides.
+Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (this branch): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. The curator is an agent you run with that prompt; nothing runs it automatically. Planned and **not built yet**: slice 3, the publisher (`tools/brain_publish.py`, so until then proposals wait for a human to apply them) and a standalone privacy lint CLI; slice 4, the sync guides (Obsidian Sync first, a private git remote second).
 
 ## What this is not
 

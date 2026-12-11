@@ -8,7 +8,7 @@ status: pending
 source_events:
   - event_id: 7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
     intake_path: intake/2026-01-15-7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d-chatbot.md
-    source_sha256: a42433033e87c4e397786eef089c2e24d48dc2615af44cb09847fa6ed55ae7f9
+    source_sha256: "a42433033e87c4e397786eef089c2e24d48dc2615af44cb09847fa6ed55ae7f9"
 ---
 
 # Proposal: update the Acme website next step

@@ -75,6 +75,16 @@ python3 tools/brain_new_intake.py --vault PATH --agent coder \
 - Exit codes: `0` written, identical or a clean dry run; `1` refused (findings, a different file already there, a symlink, or a vault without `intake/`); `2` usage or internal error (bad flags, `--vault` is not an existing folder, an unreadable `--body-file`). A `--body-file` that is not UTF-8 is a refusal (`encoding`, exit `1`).
 - Text output prints the vault-relative path written; `--format json` prints `{"path", "status", "findings"}` with `status` one of `written`, `identical`, `dry-run` (which adds `note`) or `refused`.
 
+### Generator rule ids
+
+Besides the intake rules below (and `symlink`, `file-error`), the generator can report:
+
+| Rule | Meaning |
+| --- | --- |
+| `exists` | The target file already exists with different bytes; intake is create-only, so it is never overwritten. |
+| `intake-missing` | The vault has no `intake/` folder, or `intake/` is not a folder. |
+| `duplicate-event-id` | Another file in `intake/` already uses this `event_id` in its filename. |
+
 ## Supported YAML frontmatter subset
 
 The validator does not use a full YAML library. It accepts this subset and rejects anything else with a line-numbered `frontmatter` error, rather than guessing:
