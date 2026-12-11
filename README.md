@@ -56,6 +56,9 @@ schemas/             JSON Schemas for intake and proposal frontmatter
 tools/               stdlib-only Python tools
   brain_validate.py    the validator
   brain_new_intake.py  writes one valid intake note, create-only
+  brain_publish.py     applies proposals: the only writer of canonical notes
+  brain_lint_privacy.py  repo-wide privacy lint
+  pre-commit-hook.sh   opt-in git pre-commit hook that runs the privacy lint
 skill/               the portable `brain` skill (SKILL.md) and per-host setup notes
 curator/             curator prompt and checklist (CURATOR.md), starter proposal
 examples/
@@ -85,9 +88,28 @@ python3 tools/brain_new_intake.py --vault ~/my-brain --agent coder \
 
 It writes `intake/YYYY-MM-DD-<uuid>-coder.md` only if the note passes every intake check (otherwise exit 1, nothing written), never overwrites, and is safe to retry with the same `--date` and `--event-id`. Add `--dry-run` to preview. Details: [docs/intake-spec.md](docs/intake-spec.md#creating-a-note-with-brain_new_intakepy). The curator follows [curator/CURATOR.md](curator/CURATOR.md) to turn intake notes into proposals.
 
+## Publish proposals
+
+```sh
+python3 tools/brain_publish.py --vault ~/my-brain --dry-run   # report, write nothing
+python3 tools/brain_publish.py --vault ~/my-brain              # apply what may be applied
+python3 tools/brain_publish.py --vault ~/my-brain --approve <proposal_id> --approved-by alex
+```
+
+The publisher processes every `pending` or `held` proposal in `intake/proposals/`. It applies the ones the config allows without a human, holds the rest until someone approves them with `--approve`, regenerates the touched `_index/` files, and appends one receipt per proposal to `_meta/publish-ledger.jsonl` (mirrored in `intake/RECEIPTS.md`). Each apply is checked by the validator before and after; any new finding rolls it back. It sets each proposal's `status:` line: `applied`, `held`, or `rejected` for a proposal that was stale, invalid, a duplicate or failed, so the curator proposes those events again. Exit code 0 means everything was applied, held or skipped; 1 means a proposal failed; 2 means a usage, config, lock or internal error. It needs a POSIX system (on Windows it refuses to run). Details: [docs/publisher.md](docs/publisher.md).
+
+## Privacy lint
+
+```sh
+python3 tools/brain_lint_privacy.py            # every git-tracked file
+python3 tools/brain_lint_privacy.py --staged   # staged changes, for a pre-commit hook
+```
+
+It scans the repo with the validator's privacy patterns, plus an optional git-ignored local deny-list of terms that must never be committed (`.brain-privacy-deny.local`), and prints only file, line and rule. CI runs it; the pre-commit hook is opt-in. Details: [docs/privacy.md](docs/privacy.md#privacy-lint).
+
 ## Status
 
-Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (this branch, PR #2; PR #2 hardening round done, fix rounds F1 to F4, not re-audited since): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. The curator is an agent you run with that prompt; nothing runs it automatically. Planned and **not built yet**: slice 3, the publisher (`tools/brain_publish.py`, so until then proposals wait for a human to apply them) and a standalone privacy lint CLI; slice 4, the sync guides (Obsidian Sync first, a private git remote second).
+Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (done, PR #2): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. Slice 3 (this branch): `tools/brain_publish.py`, the publisher, and `tools/brain_lint_privacy.py`, the repo privacy lint with an opt-in pre-commit hook. The curator and the publisher are run by you (or your own scheduler); nothing runs them automatically. Planned and **not built yet**: slice 4, the sync guides (Obsidian Sync first, a private git remote second).
 
 ## What this is not
 

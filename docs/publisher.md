@@ -2,6 +2,15 @@
 
 `tools/brain_publish.py` applies curator proposals from `intake/proposals/`. It is the only writer of canonical notes and indexes, of `intake/RECEIPTS.md`, of the ledger `_meta/publish-ledger.jsonl`, and of a proposal's `status:` line. Every rule about what a proposal may contain or target comes from `tools/brain_validate.py` (see [proposal-spec.md](proposal-spec.md)); the publisher adds the decisions, the writing and the receipts.
 
+In short:
+
+- Nothing runs it automatically; you run it (CI runs `--dry-run` on `vault-template`).
+- The proposal's `status:` line is the commit marker: it is set to `applied` in the same transaction as the edits, so an applied proposal is never applied twice.
+- Every failure (`stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed`) sets `status: rejected`, so the curator treats those events as new and proposes them again.
+- No operation may target `_index/` (`index-target`, `invalid`): the publisher regenerates the indexes itself.
+- `--dry-run` judges each proposal against the vault as it is now and writes nothing.
+- It needs `O_NOFOLLOW`, directory descriptors and `flock`; on Windows it refuses to run (`unsupported-platform`).
+
 ## Command line
 
 ```sh

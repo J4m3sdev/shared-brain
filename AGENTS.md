@@ -4,7 +4,7 @@ This repo is `shared-brain`: a starter Markdown vault (`vault-template/`), docs 
 
 ## Layout
 
-- `tools/brain_validate.py`: the validator. `tools/brain_new_intake.py`: writes one intake note, create-only, refusing anything the validator would flag.
+- `tools/brain_validate.py`: the validator. `tools/brain_new_intake.py`: writes one intake note, create-only, refusing anything the validator would flag. `tools/brain_publish.py`: the publisher, the only writer of canonical notes. `tools/brain_lint_privacy.py`: the repo privacy lint (`tools/pre-commit-hook.sh` runs it on staged files).
 - `skill/`: the portable agent skill (`skill/brain/SKILL.md`) and per-host setup notes. `curator/`: the curator prompt and checklist (`CURATOR.md`) and a starter proposal.
 - `schemas/`, `docs/`, `vault-template/`, `examples/vault-sample/`, and `tests/` (one `test_*.py` per area; `tests/_util.py` puts `tools/` on the import path).
 
@@ -14,6 +14,8 @@ This repo is `shared-brain`: a starter Markdown vault (`vault-template/`), docs 
 python3 tools/brain_validate.py vault-template --strict        # validate the template vault
 python3 tools/brain_validate.py examples/vault-sample --strict  # validate the examples
 python3 -m unittest discover -s tests                         # run tests
+python3 tools/brain_lint_privacy.py                           # privacy lint of tracked files
+python3 tools/brain_publish.py --vault vault-template --dry-run  # publisher smoke test
 ruff check .                                                  # lint, if ruff is installed (CI runs it)
 ```
 

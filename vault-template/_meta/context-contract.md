@@ -40,7 +40,7 @@ Before a claim moves from intake into a note, the curator asks:
 
 - `writable_roots` (required list): folders ending in `/` (a proposal may target files below them, never the folder itself) and single files such as `Current State.md`. An empty list means nothing is writable.
 - `deny` (list): paths proposal operations must never target, even inside a writable root: the intake inbox, this `_meta/` folder, Obsidian settings, and the root instruction files. The validator refuses `intake/`, `_meta/`, `.obsidian/`, `AGENTS.md`, `CLAUDE.md`, `START HERE.md`, `README.md` and `Dashboard.md` even without this list, and agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md` and the like) in any folder; `deny` can only add to them.
-- `publisher_generated`: files the publisher writes itself, outside any proposal. Only `intake/RECEIPTS.md`.
+- `publisher_generated`: files the publisher writes itself, outside any proposal. Only `intake/RECEIPTS.md`. (The publisher also appends its ledger, `_meta/publish-ledger.jsonl`, regenerates `_index/`, and sets each proposal's `status:` line.)
 - `approval.auto_apply`: operation kinds (`create_file`, `append_under_heading`) applied without a human, when nothing in `review_hold_conditions` applies.
 - `approval.review_hold`: operation kinds (`replace_once`) that always wait for human approval.
 - `approval.review_hold_conditions`: situations that force a hold whatever the operation: `contradiction`, `unverified_claim`, `delete`, `rename`, `status_change`, `current_state_rewrite`.

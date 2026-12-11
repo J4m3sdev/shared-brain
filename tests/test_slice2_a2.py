@@ -40,7 +40,7 @@ class HomePathTests(unittest.TestCase):
     def test_account_names_are_flagged(self):
         for text in (U + "alex.jones/x", H + "sam_smith/x", U + "user_john/x",
                      "~ is " + H + "alexr/notes", "C:" + "\\Users\\alex.jones\\Desktop",
-                     "C:" + "/Users/alex.jones/Desktop", "(" + H + "alexr/x)",
+                     "C:" + "/" + "Users/alex.jones/Desktop", "(" + H + "alexr/x)",
                      "path=" + H + "alexr/x", "`" + H + "alexr/x`", "dir:" + H + "alexr/x",
                      U + "Alexander"):
             with self.subTest(text=text):

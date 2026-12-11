@@ -11,6 +11,7 @@ from pathlib import Path
 
 import _util  # noqa: F401
 import brain_new_intake
+import brain_publish
 from brain_validate import PRIVACY_PATTERNS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +24,13 @@ SPECS = "\n".join((ROOT / "docs" / name).read_text(encoding="utf-8")
 RULE_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 TEST_COMMAND = "python3 -m unittest discover -s tests"
 BARE_SENTENCE = "Bare `python3 -m unittest` discovers no tests in this layout."
+USES_PINS = [
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+]
+LINT_STEP = "      - run: python3 tools/brain_lint_privacy.py"
+PUBLISH_STEP = "      - run: python3 tools/brain_publish.py --vault vault-template --dry-run"
 
 
 def emitted_rules(source=SOURCE):
@@ -98,6 +106,24 @@ class CiTests(unittest.TestCase):
         self.assertTrue(guard.search("Ran 1 test in 0.1s"))
         self.assertFalse(guard.search("Ran 0 tests in 0.000s\n\nOK"))
 
+    def test_action_pins_permissions_and_triggers_unchanged(self):
+        self.assertEqual([line for line in CI.splitlines() if "uses:" in line], USES_PINS)
+        head = CI.split("\njobs:\n", 1)[0]
+        self.assertIn("on:\n  pull_request:\n  push:\n    branches: [main]\n", head)
+        self.assertIn("permissions:\n  contents: read\n", head)
+        self.assertEqual(re.findall(r"timeout-minutes: ([0-9]+)", CI), ["5"])
+
+    def test_privacy_lint_step_follows_ruff(self):
+        lines = CI.splitlines()
+        self.assertEqual(lines[lines.index("      - run: ruff check .") + 1], LINT_STEP)
+        self.assertEqual(CI.count("brain_lint_privacy.py"), 1)
+
+    def test_publish_dry_run_step_follows_intake_dry_run(self):
+        lines = CI.splitlines()
+        i = next(k for k, line in enumerate(lines) if "brain_new_intake.py" in line)
+        self.assertEqual(lines[i + 1], PUBLISH_STEP)
+        self.assertEqual(CI.count("brain_publish.py"), 1)
+
     def test_python_versions(self):
         self.assertEqual(re.findall(r'python-version: "([0-9.]+)"', CI), ["3.12", "3.10"])
 
@@ -152,21 +178,29 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("0 means clean", readme)
 
     def test_template_status_notes(self):
-        # Reversed in slice 2: the status no longer says only the validator exists.
+        # Reversed in slice 3: the publisher exists, so nothing says it does not yet.
         for name in ("README.md", "START HERE.md"):
             with self.subTest(name=name):
                 text = (ROOT / "vault-template" / name).read_text(encoding="utf-8")
                 status = text.split("## Status\n", 1)[1]
                 self.assertNotIn("only the validator exists", status)
+                self.assertNotIn("does not yet", status)
                 for piece in ("`tools/brain_new_intake.py`", "`skill/brain/SKILL.md`",
-                              "`curator/CURATOR.md`", "The publisher does not yet",
+                              "`curator/CURATOR.md`", "`tools/brain_publish.py`", "--approve",
                               "accumulate in `intake/`"):
                     self.assertIn(piece, status)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         status = readme.split("## Status\n", 1)[1].split("\n## ", 1)[0]
-        for piece in ("slice 3", "`tools/brain_publish.py`", "slice 4", "not built yet"):
+        for piece in ("Slice 3", "`tools/brain_publish.py`", "`tools/brain_lint_privacy.py`",
+                      "slice 4", "not built yet"):
             self.assertIn(piece, status)
-        self.assertIn("## Submit a note", readme)
+        for stale in ("publisher (planned", "lint is planned", "privacy lint CLI (slice 3)",
+                      "No publisher exists yet", "not built yet: slice 3"):
+            for path in doc_files() + [ROOT / "SECURITY.md"]:
+                with self.subTest(stale=stale, path=path.name):
+                    self.assertNotIn(stale, path.read_text(encoding="utf-8"))
+        for name in ("## Submit a note", "## Publish proposals", "## Privacy lint"):
+            self.assertIn(name, readme)
 
     def test_hash_values_are_quoted(self):
         rule = "an all-digit hash would otherwise parse as an integer"
@@ -191,6 +225,17 @@ class DocsTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(brain_new_intake.main(args), 0)
         self.assertEqual(sorted(os.listdir(ROOT / "vault-template" / "intake")), before)
+
+    def test_ci_publish_dry_run(self):
+        argv = shlex.split(PUBLISH_STEP.split("run: ", 1)[1])
+        self.assertEqual(argv[:2], ["python3", "tools/brain_publish.py"])
+        args = argv[2:]
+        args[args.index("--vault") + 1] = str(ROOT / args[args.index("--vault") + 1])
+        vault = ROOT / "vault-template"
+        before = {p: p.read_bytes() for p in vault.rglob("*") if p.is_file()}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(brain_publish.main(args), 0)
+        self.assertEqual({p: p.read_bytes() for p in vault.rglob("*") if p.is_file()}, before)
 
     def test_removed_claims_stay_removed(self):
         self.assertNotIn("Only a vault with no config file at all skips", SPECS)

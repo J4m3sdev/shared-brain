@@ -369,12 +369,12 @@ def _json_depth_ok(text: str) -> bool:
     Checked before parsing, so the result never depends on the json module's recursion."""
     depth = 0
     for m in _JSON_TOKEN_RE.finditer(text):
-        token = m.group()
-        if token in "[{":
+        tok = m.group()
+        if tok in "[{":
             depth += 1
             if depth > MAX_JSON_DEPTH:
                 return False
-        elif token in "]}":
+        elif tok in "]}":
             depth -= 1
     return True
 
