@@ -84,7 +84,7 @@ When the vault has `_meta/publisher-config.json`:
 - The path must be a file below a `writable_roots` folder entry (never the folder itself, so `projects` and `projects/` are rejected), or exactly equal to a file entry such as `Current State.md`.
 - Matching ignores case.
 
-A full vault (one with `_meta/`, `_index/`, `templates/` or one of the note folders) must have the config: without it the result is `config-missing` and nothing is writable. In an examples folder, or for a single proposal with no vault root around it, only the reserved targets are checked.
+Every vault root that is not an examples folder (see [Examples](#examples)) is a full vault, whatever folders it holds (`intake/` plus `notes/` counts), and must have the config: without it the result is `config-missing` and nothing is writable. In an examples folder, or for a single proposal with no vault root around it, only the reserved targets are checked.
 
 Proposal operations can never target `intake/`, a reserved path or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).
 
@@ -142,7 +142,7 @@ When you run the validator on a whole vault, it also checks the folder itself an
 | `intake-layout` | Warning: a non-Markdown file under `intake/` (not read), a non-empty `.gitkeep` (privacy-scanned), a dot-folder under `intake/`, or a Markdown file in an unexpected place under `intake/` (also checked as an intake note). See [intake-spec.md](intake-spec.md#rule-ids). |
 | `unreadable` | A folder (or the vault root, shown as the path you passed) could not be listed, or an entry could not be inspected. Nothing below it was checked, so this is an error: the scan is incomplete. |
 | `case-conflict` | Two entries in one folder differ only by case, or the inbox folder is not spelled `intake`. |
-| `config-missing` | A full vault (with `_meta/`, `_index/`, `templates/` or a note folder) has no `_meta/publisher-config.json`. Nothing is writable. |
+| `config-missing` | A vault root that is not an examples folder has no `_meta/publisher-config.json`. Nothing is writable. |
 | `config-json` | `_meta/publisher-config.json` exists but is not a regular file, its path is blocked (`_meta` is a file, for example) or could not be checked, it cannot be read, is not UTF-8, is not valid strict JSON (duplicate member names, `NaN` or `Infinity`, too deeply nested), is not a JSON object, is missing `writable_roots`, or has a `writable_roots` or `deny` that is not a list of non-empty strings. In every one of these cases, and when the config or `_meta/` is a symlink (reported as `symlink`, never read), the config fails closed: nothing is writable, so every operation gets `op-not-writable`. `"writable_roots": []` is valid and also means nothing is writable. |
 | `encoding` | A Markdown file is not valid UTF-8. |
 | `file-too-large` | A Markdown file or the config is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read and nothing else is checked; for the config, it fails closed. |
@@ -168,12 +168,12 @@ Output is sorted `path:line: [rule-id] message`, with warnings marked `warning:`
 Exit codes:
 
 - `0`: no errors. Warnings keep the exit code at `0` unless you pass `--strict`, which turns every warning into an error.
-- `1`: at least one error, including an incomplete scan (`unreadable`, `file-error`).
+- `1`: at least one error, including an incomplete scan (`unreadable`, `file-error`). A path that exists but is a pipe, socket or device gives one `file-error` and is not read.
 - `2`: a usage error (no such path, a file that is neither an intake note nor a proposal) or an internal error.
 
 A single file is checked as an intake note if its folder is `intake/` (any case), or as a proposal if its folder is `proposals/` (a `README.md` there is not a proposal). The path is normalized lexically first (`..` and `.` collapse, nothing is resolved), so `intake/proposals/../proposals/x.md` is checked exactly like `intake/proposals/x.md`. The vault root is the folder above `intake/`. Config findings are shown relative to the root as you wrote the path (`_meta/publisher-config.json` when you run from the vault root); an absolute path is shown only if you passed one. Duplicate `event_id`s are only found in vault runs.
 
-Symlinks are never followed. The path you pass is checked before anything else: if it is a symlink (to a file or folder, broken, or looping, including a vault root that is a symlink), the result is a single `symlink` finding and exit 1. For a single file, every folder from the vault root down to the file is checked, in the path as given and as normalized; symlinks above the vault root (such as `/tmp` on macOS) are ignored. A relative path is resolved against `$PWD` when it names the same folder as the working folder, so running from inside a symlinked `intake/` is detected. When `PWD` is not set, a symlinked working folder cannot be detected.
+Symlinks are never followed. The path you pass is checked before anything else: if it is a symlink (to a file or folder, broken, or looping), the result is a single `symlink` finding and exit 1. A symlinked vault root is always reported that way, in every mode, with a message telling you to pass the real folder: `vlink`, `vlink/`, `vlink/./`, `vlink/intake/..`, `.` run from inside `vlink`, and a single file below it. For a folder, the folder and every component below it are checked in the path as given and as normalized; for a single file, every folder from the vault root down to the file is. Symlinks above the vault root (such as `/tmp` on macOS) are ignored. A relative path is resolved against `$PWD` when it names the same folder as the working folder, so running from inside a symlinked vault or `intake/` is detected. When `PWD` is not set, a symlinked working folder cannot be detected.
 
 Files are opened without following symlinks: every folder below the vault root is opened with `O_NOFOLLOW`, and only regular files are read. Where `O_NOFOLLOW` is not available (Windows), each part of the path is checked with `lstat` before the file is opened by name, which leaves a short window in which a swapped symlink could be followed.
 

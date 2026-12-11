@@ -525,8 +525,22 @@ _IPV6_FORMS = "|".join([
 _AFTER_LABEL = "(?:" + "|".join(
     r"(?<=[G-Zg-z_]" + r"[A-Za-z0-9_]" * k + r"[:=])" for k in range(4)
 ) + ")"
-# Home folders whose second segment is a placeholder rather than a real account name.
-_HOME_PLACEHOLDER = r"(?i:user|you|name|example|username|me|alex|sam)(?![A-Za-z0-9])"
+# Home folders whose account segment is a placeholder rather than a real account name.
+# Only a whole segment counts: it must end at a slash, quote, space, closing bracket,
+# comma, semicolon, colon or the end (trailing emphasis underscores allowed), so
+# user_john and alex.jones are names.
+_HOME_PLACEHOLDER = (
+    r"(?i:user|you|name|example|username|me|alex|sam)_*(?=[/\\\"'`\s)\]>,;:]|$)"
+)
+_HOME_NAME = r"(?!" + _HOME_PLACEHOLDER + r")[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_HTTP_VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+# /home/<name>/<more> must start a token: start of line, or after whitespace, a quote,
+# a backtick, "=", ":" or a "(" that does not follow "]" (so not a Markdown link
+# target); and not right after an HTTP verb ("GET /home/feed/7" is a web route).
+_LINUX_HOME_START = (
+    r"(?:^|(?<=[\s\"'`=:])|(?<=\()(?<!\]\())"
+    + "".join(r"(?<!\b" + verb + r"\s)" for verb in _HTTP_VERBS)
+)
 _B64 = r"[A-Za-z0-9+/]"
 _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = (
@@ -683,8 +697,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "home-path",
         re.compile(
-            r"(?<![A-Za-z0-9])(?:/(?i:users|home)/|[A-Za-z]:[\\/](?i:users)[\\/])"
-            + r"(?!" + _HOME_PLACEHOLDER + r")[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+            # macOS /Users/<name> (case-sensitive; lowercase /users is a web route),
+            # Windows C:\\Users\\<name> (either slash), Linux /home/<name>/<more>.
+            r"(?<![A-Za-z0-9])(?:/Users/|[A-Za-z]:[\\/](?i:users)[\\/])" + _HOME_NAME
+            + r"|" + _LINUX_HOME_START + r"/home/" + _HOME_NAME + r"/[A-Za-z0-9._~-]"
         ),
         "home folder path that names a user account",
     ),
@@ -1797,15 +1813,10 @@ def is_examples_root(root) -> bool:
             and _vault_path_state(root, dirs[0] + "/proposals") == "dir")
 
 
-def has_standard_folders(root) -> bool:
-    """True for a full vault: one with _meta/, _index/, templates/ or a canonical folder."""
-    return any(_vault_path_state(root, name) == "dir"
-               for name in ("_meta", "_index", "templates") + CANONICAL_FOLDERS)
-
-
 def _missing_config(root, config: dict | None) -> tuple[dict | None, list[Finding]]:
-    """A full vault without a config fails closed; examples and loose files do not."""
-    if config is None and root is not None and has_standard_folders(root):
+    """Every vault root that is not an examples folder needs the config; without it
+    nothing is writable. Examples folders and loose files need none."""
+    if config is None and root is not None and not is_examples_root(root):
         return _fail_closed(), [Finding(CONFIG_PATH, 1, "config-missing",
                                         "a vault needs _meta/publisher-config.json; nothing is"
                                         " writable without it")]
@@ -2164,6 +2175,26 @@ def _symlink_below(start: str, paths: list[str]) -> str | None:
     return None
 
 
+def _symlink_finding(shown: str, is_root: bool) -> Finding:
+    if is_root:
+        return Finding(shown, 1, "symlink",
+                       "the vault folder is a symlink; not followed. Pass the real folder")
+    return Finding(shown, 1, "symlink", "file or folder is a symlink; not followed")
+
+
+def _vault_root_symlink(given: str) -> str | None:
+    """The shown path of a symlink at or below a folder argument, checked on the path
+    as given and lexically normalized, from the logical working folder ($PWD).
+    Folders above the vault root (such as /tmp on macOS) are not looked at."""
+    cwd = _logical_cwd()
+    original = given if os.path.isabs(given) else os.path.join(cwd, given)
+    root = os.path.normpath(original)
+    link = _symlink_below(root, [original, root])
+    if link is None:
+        return None
+    return link if os.path.isabs(given) else os.path.relpath(link, cwd)
+
+
 def validate_single_file(path) -> list[Finding]:
     """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/).
 
@@ -2191,8 +2222,7 @@ def validate_single_file(path) -> list[Finding]:
     link = _symlink_below(root or folder, [original, norm])
     if link:
         shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
-        return [Finding(shown_link, 1, "symlink",
-                        "file or folder is a symlink; not followed")]
+        return [_symlink_finding(shown_link, link == root)]
     if root is not None:
         rel = os.path.relpath(norm, root).replace(os.sep, "/")
         text, problems = _read_text_nofollow(rel, given, root)
@@ -2250,13 +2280,18 @@ def _main(argv) -> int:
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [Finding(args.path, 1, "symlink", "path is a symlink; not followed")]
+            findings = [_symlink_finding(args.path, target.is_dir())]
         elif target.is_dir():
-            findings = [
+            link = _vault_root_symlink(args.path)
+            findings = [_symlink_finding(link, True)] if link else [
                 replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
             ]
         elif target.is_file():
             findings = validate_single_file(target)
+        elif os.path.lexists(target):
+            findings = [Finding(args.path, 1, "file-error",
+                                "not a regular file or folder (a pipe, socket or device);"
+                                " not read")]
         else:
             raise UsageError(f"no such file or directory: {safe_text(args.path)}")
     except UsageError as e:
