@@ -6,7 +6,8 @@ This repo is `shared-brain`: a starter Markdown vault (`vault-template/`), docs 
 
 - `tools/brain_validate.py`: the validator. `tools/brain_new_intake.py`: writes one intake note, create-only, refusing anything the validator would flag. `tools/brain_publish.py`: the publisher, the only writer of canonical notes. `tools/brain_lint_privacy.py`: the repo privacy lint (`tools/pre-commit-hook.sh` runs it on staged files).
 - `skill/`: the portable agent skill (`skill/brain/SKILL.md`) and per-host setup notes. `curator/`: the curator prompt and checklist (`CURATOR.md`) and a starter proposal.
-- `schemas/`, `docs/`, `vault-template/`, `examples/vault-sample/`, and `tests/` (one `test_*.py` per area; `tests/_util.py` puts `tools/` on the import path).
+- `docs/`: concepts, the intake, proposal, publisher and privacy specs, and the guides `setup-obsidian-sync.md` (recommended sync), `setup-git-sync.md` (private git remote) and `agent-hosts.md`.
+- `schemas/`, `vault-template/`, `examples/vault-sample/`, and `tests/` (one `test_*.py` per area; `tests/_util.py` puts `tools/` on the import path; a docs-and-sync test checks every relative Markdown link and runs a local git-sync round trip).
 
 ## Run checks
 

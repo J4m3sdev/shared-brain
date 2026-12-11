@@ -163,4 +163,4 @@ Every intake note and proposal file is scanned line by line, and each line a sec
 | `github-token`, `api-key`, `stripe-style-key`, `google-api-key`, `jwt`, `aws-access-key`, `slack-token`, `bearer-token` | Common token formats (`sk-` style keys, `sk_live_`/`sk_test_` style keys, JSON Web Tokens, and so on). |
 | `secret-assignment` | A key named like `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_key`, `auth_token`, `access_token` or `token` (also inside names like `DB_PASSWORD`), followed by `= value` (6+ characters), `: "quoted value"` (6 to 256 characters), or `: value` of 8+ characters with a digit and a letter among its first 256 characters. Placeholders such as `<redacted>`, `***`, `redacted`, `none`, `null` and `changeme` are ignored, so prose like `Password: stored in the password manager` passes. |
 
-Canonical notes are intentionally not privacy-scanned in slice 1.
+Canonical notes are intentionally not privacy-scanned by the validator; to check them, run the privacy lint on the vault folder (see [privacy.md](privacy.md#privacy-lint)).
