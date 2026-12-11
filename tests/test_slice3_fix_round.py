@@ -366,26 +366,36 @@ class StagingTests(FixVault):
 
         with mock.patch.object(bp.os, "link", swap_then_link):
             code, data = self.run_json()
-        self.assertEqual(code, 2)
+        # Slice 4 (R7): the foreign file the link put at the new name is removed again
+        # at once, so the rollback is clean and the proposal is marked rejected.
+        self.assertEqual(code, 1)
         self.assertEqual(data["results"][0]["status"], "apply_failed")
-        self.assertIn("rollback-conflict", [f["rule"] for f in data["findings"]])
-        self.assertEqual(self.status_of(rel), "status: pending")
+        self.assertEqual(data["findings"], [])
+        self.assertFalse(os.path.exists(self.path(CREATE["path"])))
+        self.assertEqual(self.status_of(rel), "status: rejected")
 
     def test_publisher_staged_bytes_changed_before_rename(self):
         rel = self.proposal("acme-one", [APPEND])
+        original = self.read(PROJECT)
         real = os.rename
+        calls = []
 
         def tamper_then_rename(src, dst, **kw):
-            fd = os.open(src, os.O_WRONLY | os.O_APPEND, dir_fd=kw["src_dir_fd"])
-            os.write(fd, b"tampered\n")
-            os.close(fd)
+            if not calls:  # only the first rename: the publisher's own restore is real
+                fd = os.open(src, os.O_WRONLY | os.O_APPEND, dir_fd=kw["src_dir_fd"])
+                os.write(fd, b"tampered\n")
+                os.close(fd)
+            calls.append(dst)
             return real(src, dst, **kw)
 
         with mock.patch.object(bp.os, "rename", tamper_then_rename):
             code, data = self.run_json()
-        self.assertEqual(code, 2)
-        self.assertIn({"rule": "rollback-failed", "op": None}, data["results"][0]["findings"])
-        self.assertEqual(self.status_of(rel), "status: pending")
+        # Slice 4 (R7): the tampered file is replaced by the original bytes at once.
+        self.assertEqual(code, 1)
+        self.assertEqual(data["results"][0]["findings"],
+                         [{"rule": "staging-changed", "op": None}])
+        self.assertEqual(self.read(PROJECT), original)
+        self.assertEqual(self.status_of(rel), "status: rejected")
 
 
 @unittest.skipUnless(POSIX and bv.DIR_FD_WALK, "needs dir_fd")
@@ -578,12 +588,17 @@ class LedgerIOTests(FixVault):
         self.assertEqual(self.status_of(rel), "status: applied")
         self.proposal("acme-two", [dict(APPEND, text="- again")])  # same event
         code, data = self.run_json()
-        self.assertEqual(data["results"][0]["findings"],
-                         [{"rule": "events-applied", "op": None}])
+        # Slice 4 (R4): only the ledger says "applied"; the unrecorded applied file holds
+        # the other proposal for a human instead.
+        self.assertEqual((data["results"][0]["status"], data["results"][0]["findings"]),
+                         ("held", [{"rule": "hold-unrecorded-applied", "op": None}]))
 
     def test_incomplete_or_mistyped_records_refuse(self):
+        event = {"event_id": EID, "intake_path": "intake/" + INTAKE_NAME,
+                 "source_sha256": "0" * 64}
         good = {"ts": "2026-01-16T08:00:00Z", "proposal_id": "first", "proposal_path": None,
-                "status": "applied", "ops": 1, "rules": [], "events": []}
+                "proposal_sha256": "1" * 64, "status": "applied", "ops": 1, "rules": [],
+                "events": [event]}
         for bad in ({"ts": "bad", "status": "applied", "events": [], "proposal_id": "first"},
                     dict(good, ts="bad"), dict(good, proposal_id=["first"]),
                     dict(good, ops=True), dict(good, rules=[1]), dict(good, extra=1),
