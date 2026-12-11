@@ -46,9 +46,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         lines = out.splitlines()
         self.assertEqual(len(lines), 3)
-        self.assertEqual(lines, sorted(lines, key=lambda s: (
-            s.split(":")[0], int(s.split(":")[1])
-        )))
+        def location(line):
+            path, number = line.split(": ", 1)[0].rsplit(":", 1)
+            return path, int(number)
+
+        self.assertEqual(lines, sorted(lines, key=location))
         self.assertTrue(lines[0].endswith(
             "a.md:2: [broken-link] [[gone]] does not resolve to a vault file"
         ))

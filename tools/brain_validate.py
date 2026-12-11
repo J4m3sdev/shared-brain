@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -439,18 +440,27 @@ _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = (
     r"(?:" + _TAILNET + r"|localdomain|local|lan|internal|intranet|corp|home" + _DOT + r"arpa)"
 )
-# A hostname ends at a non-word, non-hyphen character; a dot only ends it when no
-# word character follows, so `settings.local.json` is a file name, not a host.
-_HOST_END = r"(?![\w-]|" + _DOT + r"\w)"
+# A hostname ends at a character that is not a word character, hyphen or "(";
+# a dot only ends it when no word character follows. So `settings.local.json` is a
+# file name and `threading.local()` is code, not hosts.
+_HOST_END = r"(?![\w(-]|" + _DOT + r"\w)"
 _KEY_WORDS = (
-    r"(?i:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key"
+    r"(?i:password|passwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key"
     r"|auth[_-]?token|access[_-]?token|token)"
 )
 # Values that are clearly not secrets: <placeholders>, ***, redacted, none, null.
 _PLACEHOLDER = r"(?!(?i:<|\*{3}|redacted\b|none\b|null\b|changeme\b))"
-# A secret-looking value has a digit, or an upper-case letter or symbol after its first
-# character; plain lower-case words ("password: changed") are prose.
-_SECRETISH = r"""(?=[^\s"'<]*[0-9]|[^\s"'<]+[A-Z_!#$%^&*+=/~-])"""
+_VALUE_CHAR = r"""[^\s"'<]"""
+# A key counts as assigned a secret when it is followed by
+#   `= value` (6+ chars), or `: "quoted value"` (6+ chars), or
+#   `: value` where the value is 8+ chars with both a digit and a letter.
+# So "Password: stored in the password manager" and "Token: rotated yesterday" are prose.
+_SECRET_VALUE = (
+    r"(?:\s*=\s*[\"']?" + _PLACEHOLDER + _VALUE_CHAR + r"{6,}"
+    + r"|\s*:\s*[\"']" + _PLACEHOLDER + _VALUE_CHAR + r"{6,}[\"']"
+    + r"|\s*:\s*" + _PLACEHOLDER + r"(?=" + _VALUE_CHAR + r"*[0-9])(?=" + _VALUE_CHAR
+    + r"*[A-Za-z])" + _VALUE_CHAR + r"{8,})"
+)
 _B64URL = r"[A-Za-z0-9_-]"
 
 PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
@@ -560,10 +570,9 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     ),
     PrivacyPattern(
         "secret-assignment",
-        # Matches DB_PASSWORD=..., api_key: ..., and JSON "password": "...".
+        # Matches DB_PASSWORD=..., api_key: a1b2c3d4e5, and JSON "password": "...".
         re.compile(
-            r"(?<![A-Za-z0-9])" + _KEY_WORDS + r"(?![A-Za-z0-9])[\"']?\s*[:=]\s*[\"']?"
-            + _PLACEHOLDER + _SECRETISH + r"[^\s\"'<]{6,}"
+            r"(?<![A-Za-z0-9])" + _KEY_WORDS + r"(?![A-Za-z0-9])[\"']?" + _SECRET_VALUE
         ),
         "password, secret or token assigned a value",
     ),
@@ -599,6 +608,10 @@ CLAIMS_COLUMNS = (
 )
 VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)")
+# Any indentation: used to forbid code in intake and to skip links in code.
+_ANY_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([^`\s]*)")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])\s")
+REQUIRED_CLAIM_CELLS = ("claim", "source", "disposition")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
 
 
@@ -658,14 +671,18 @@ def _is_closing_fence(line: str, fence: str) -> bool:
     return bool(s) and set(s) == {fence[0]} and len(s) >= len(fence)
 
 
-def _fenced_blocks(lines: list[str], offset: int = 1) -> list[tuple[int, str, list[str], bool]]:
+def _fenced_blocks(
+    lines: list[str], offset: int = 1, any_indent: bool = False
+) -> list[tuple[int, str, list[str], bool]]:
     """Return (open_line, info, content_lines, closed) per fenced block.
 
-    offset is the 1-based line number of lines[0].
+    offset is the 1-based line number of lines[0]. With any_indent, fences
+    indented by 4+ spaces (for example inside list items) count too.
     """
+    fence_re = _ANY_FENCE_RE if any_indent else _FENCE_RE
     blocks, i = [], 0
     while i < len(lines):
-        m = _FENCE_RE.match(lines[i])
+        m = fence_re.match(lines[i])
         if not m:
             i += 1
             continue
@@ -768,7 +785,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
         ))
 
     findings += _privacy_findings(path, text)
-    for open_line, _, _, _ in _fenced_blocks(lines):
+    for open_line, _, _, _ in _fenced_blocks(lines, any_indent=True):
         findings.append(Finding(
             path,
             open_line,
@@ -821,6 +838,15 @@ def _path_under(path_key: str, entry: str) -> bool:
     return path_key == entry
 
 
+def _in_writable_root(path_key: str, entry: str) -> bool:
+    """A folder entry ("projects/") allows files below it, never the folder itself;
+    a file entry ("Current State.md") allows exactly that file."""
+    entry = entry.casefold()
+    if entry.endswith("/"):
+        return path_key.startswith(entry) and len(path_key) > len(entry)
+    return path_key == entry
+
+
 def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]]:
     norm = op_path.replace("\\", "/")
     parts = norm.split("/")
@@ -840,17 +866,17 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
         problems.append(("op-path", "segments must not end with a space or a dot"))
     if any(part.startswith(".") for part in parts):
         problems.append(("op-path", "must not target dot-files or dot-folders"))
-    if config:
+    if config is not None:
         key = norm.casefold()
         denied = [d for d in config.get("deny", []) if _path_under(key, d)]
         if denied:
             problems.append(("op-denied", f"targets denied path {denied[0]!r}"))
-        roots = config.get("writable_roots") or []
+        roots = config.get("writable_roots", [])
         if any(r.endswith("/") and key == r.casefold().rstrip("/") for r in roots):
             problems.append(
                 ("op-not-writable", "names a writable root folder; target a file in it")
             )
-        elif roots and not any(_path_under(key, r) for r in roots):
+        elif not any(_in_writable_root(key, r) for r in roots):
             problems.append(("op-not-writable", "is outside writable_roots"))
     return problems
 
@@ -880,6 +906,30 @@ def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
     return rows
 
 
+def _vault_path_state(root, rel: str) -> str:
+    """'symlink', 'missing', 'file' or 'other' for a vault-relative path, checking each
+    component without following symlinks."""
+    current = Path(root)
+    for part in rel.split("/"):
+        current = current / part
+        if current.is_symlink():
+            return "symlink"
+        if not os.path.lexists(current):
+            return "missing"
+    return "file" if current.is_file() else "other"
+
+
+def _op_symlink_problem(vault_root, rel: str) -> str | None:
+    if _vault_path_state(vault_root, rel) == "symlink":
+        return "passes through a symlink"
+    try:
+        target = (Path(vault_root) / rel).resolve()
+        inside = target.is_relative_to(Path(vault_root).resolve())
+    except (OSError, RuntimeError):
+        inside = False
+    return None if inside else "resolves outside the vault"
+
+
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
     rows = _table_rows(heading_line, content)
     wanted = " | ".join(CLAIMS_COLUMNS)
@@ -892,8 +942,12 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
         return [Finding(
             path, header_line, "claims-table", f"table columns must be exactly: {wanted}"
         )]
-    if len(rows) < 2 or not re.fullmatch(r"[\s|:-]+", rows[1][1]):
-        return [Finding(path, header_line, "claims-table", "table is missing its separator row")]
+    separator = _table_cells(rows[1][1]) if len(rows) > 1 else []
+    if len(separator) != len(CLAIMS_COLUMNS) or not all(
+        re.fullmatch(r":?-+:?", cell) for cell in separator
+    ):
+        return [Finding(path, header_line, "claims-table",
+                        "table needs a separator row of 7 cells like | --- |")]
     if len(rows) < 3:
         return [Finding(path, header_line, "claims-table", "table has no claim rows")]
     findings = []
@@ -915,14 +969,19 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
                 f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}",
             ))
         empty = [col for col, cell in zip(CLAIMS_COLUMNS, cells, strict=True) if not cell]
-        if empty:
+        required = [col for col in empty if col in REQUIRED_CLAIM_CELLS]
+        optional = [col for col in empty if col not in REQUIRED_CLAIM_CELLS]
+        if required:
             findings.append(Finding(path, ln, "claims-empty-cell",
-                                    f"empty cell(s): {', '.join(empty)}", "warning"))
+                                    f"required cell(s) empty: {', '.join(required)}"))
+        if optional:
+            findings.append(Finding(path, ln, "claims-empty-cell",
+                                    f"empty cell(s): {', '.join(optional)}", "warning"))
     return findings
 
 
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
-                      config: dict | None) -> list[Finding]:
+                      config: dict | None, vault_root=None) -> list[Finding]:
     findings = []
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
@@ -960,11 +1019,17 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
     findings += [Finding(path, open_line, "operations-schema", error) for error in errors]
     ops = data.get("operations") if isinstance(data, dict) else None
     for i, op in enumerate(ops if isinstance(ops, list) else []):
-        if isinstance(op, dict) and isinstance(op.get("path"), str):
-            for rule, msg in _op_path_problems(op["path"], config):
-                findings.append(Finding(
-                    path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"
-                ))
+        if not (isinstance(op, dict) and isinstance(op.get("path"), str)):
+            continue
+        problems = _op_path_problems(op["path"], config)
+        if vault_root is not None and not any(rule == "op-path" for rule, _ in problems):
+            msg = _op_symlink_problem(vault_root, op["path"].replace("\\", "/"))
+            if msg:
+                problems.append(("op-symlink", msg))
+        for rule, msg in problems:
+            findings.append(Finding(
+                path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"
+            ))
     return findings
 
 
@@ -1028,7 +1093,15 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
                 "source-event-mismatch",
                 f"source_events[{i}].event_id does not match the uuid in its intake_path",
             ))
-        if vault_root is not None and not (Path(vault_root) / intake_path).is_file():
+        state = _vault_path_state(vault_root, intake_path) if vault_root is not None else "file"
+        if state == "symlink":
+            findings.append(Finding(
+                path,
+                events_line,
+                "symlink",
+                f"source_events[{i}].intake_path {intake_path!r} is a symlink; not followed",
+            ))
+        elif state != "file":
             findings.append(Finding(
                 path,
                 events_line,
@@ -1058,7 +1131,9 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
             findings.append(Finding(path, sections["Review Holds"][0], "review-holds",
                                     "'## Review Holds' must say what needs human approval"))
     if "Operations" in sections:
-        findings += _check_operations(path, *sections["Operations"], schema, config)
+        findings += _check_operations(
+            path, *sections["Operations"], schema, config, vault_root
+        )
     return findings
 
 
@@ -1076,13 +1151,28 @@ _WIKI_LINK_RE = re.compile(r"!?\[\[([^\[\]\n]+?)\]\]")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
 
-def _vault_files(root: Path) -> list[str]:
-    out = []
-    for p in root.rglob("*"):
-        rel = p.relative_to(root)
-        if p.is_file() and not any(part in _SKIP_DIRS for part in rel.parts):
-            out.append(rel.as_posix())
-    return sorted(out)
+def _walk_vault(root: Path) -> tuple[list[str], list[str]]:
+    """Return sorted vault-relative (files, symlinks). Symlinks are never followed,
+    so broken links and loops are harmless; skipped folders are not entered."""
+    files: list[str] = []
+    links: list[str] = []
+    stack = [(root, "")]
+    while stack:
+        folder, prefix = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            rel = prefix + entry.name
+            if entry.is_symlink():
+                links.append(rel)
+            elif entry.is_dir(follow_symlinks=False):
+                if entry.name not in _SKIP_DIRS:
+                    stack.append((Path(entry.path), rel + "/"))
+            elif entry.is_file(follow_symlinks=False):
+                files.append(rel)
+    return sorted(files), sorted(links)
 
 
 def is_examples_root(root) -> bool:
@@ -1091,7 +1181,8 @@ def is_examples_root(root) -> bool:
     if not (root / "intake" / "proposals").is_dir():
         return False
     return not [
-        p for p in root.iterdir() if p.is_dir() and p.name != "intake" and p.name not in _SKIP_DIRS
+        p for p in root.iterdir()
+        if p.is_dir() and not p.is_symlink() and p.name != "intake" and p.name not in _SKIP_DIRS
     ]
 
 
@@ -1109,6 +1200,18 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         return None, [Finding(CONFIG_PATH, 1, "config-json", f"invalid JSON: {type(e).__name__}")]
     if not isinstance(config, dict):
         return None, [Finding(CONFIG_PATH, 1, "config-json", "config must be a JSON object")]
+    problems = []
+    if "writable_roots" not in config:
+        problems.append("missing 'writable_roots' (use [] to allow nothing)")
+    for key in ("writable_roots", "deny"):
+        value = config.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            problems.append(f"'{key}' must be a list of non-empty strings")
+    if problems:
+        # Fail closed: with a broken config nothing is writable.
+        return {"writable_roots": [], "deny": []}, [
+            Finding(CONFIG_PATH, 1, "config-json", problem) for problem in problems
+        ]
     return config, []
 
 
@@ -1142,18 +1245,49 @@ def _mask_inline_code(line: str) -> str:
     return "".join(chars)
 
 
-def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
-    """Every [[target]], [[target|text]] or [[target#heading]] must name a vault file
-    (vault-relative, with or without .md). Fenced blocks and inline code are skipped."""
-    findings, fence = [], None
-    for ln, line in enumerate(_normalize(text).split("\n"), 1):
+def _code_lines(lines: list[str]) -> list[bool]:
+    """Flag lines that are code: fenced blocks at any indentation, and indented
+    (4+ spaces) code blocks that start after a blank line outside a list."""
+    flags: list[bool] = []
+    fence = None
+    prev_blank, in_list, in_indented = True, False, False
+    for line in lines:
         if fence is not None:
+            flags.append(True)
             if _is_closing_fence(line, fence):
                 fence = None
             continue
-        m = _FENCE_RE.match(line)
+        m = _ANY_FENCE_RE.match(line)
         if m:
-            fence = m.group(1)
+            fence, in_indented, prev_blank = m.group(1), False, False
+            flags.append(True)
+            continue
+        if not line.strip():
+            flags.append(in_indented)
+            prev_blank = True
+            continue
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip())
+        if indent >= 4 and (in_indented or (prev_blank and not in_list)):
+            in_indented, prev_blank = True, False
+            flags.append(True)
+            continue
+        in_indented, prev_blank = False, False
+        if _LIST_ITEM_RE.match(line):
+            in_list = True
+        elif indent == 0:
+            in_list = False
+        flags.append(False)
+    return flags
+
+
+def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
+    """Every [[target]], [[target|text]] or [[target#heading]] must name a vault file
+    (vault-relative, with or without .md). Code blocks and inline code are skipped."""
+    findings = []
+    lines = _normalize(text).split("\n")
+    for ln, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True), 1):
+        if is_code:
             continue
         line = _mask_inline_code(line)
         for link in _WIKI_LINK_RE.finditer(line):
@@ -1241,7 +1375,11 @@ def validate_vault(root) -> list[Finding]:
     root = Path(root)
     config, findings = load_config(root)
     schemas = {"intake": load_schema("intake"), "proposal": load_schema("proposal")}
-    files = _vault_files(root)
+    files, links = _walk_vault(root)
+    for rel in links:
+        findings.append(
+            Finding(rel, 1, "symlink", "symlinks are not allowed in a vault; not followed")
+        )
     file_set, examples = set(files), is_examples_root(root)
     for rel in files:
         try:
@@ -1263,9 +1401,11 @@ class UsageError(Exception):
 def validate_single_file(path) -> list[Finding]:
     """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/)."""
     path = Path(path)
-    parent = path.resolve().parent
-    is_proposal = parent.name == "proposals"
+    parent = path.absolute().parent  # never resolve: the file itself may be a symlink
+    is_proposal = parent.name == "proposals" and path.name != "README.md"
     if is_proposal or (parent.name == "intake" and path.name not in _INTAKE_SPECIAL):
+        if path.is_symlink():
+            return [Finding(str(path), 1, "symlink", "file is a symlink; not followed")]
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
