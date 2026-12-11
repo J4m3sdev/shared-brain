@@ -189,7 +189,10 @@ class IntakeWalkTests(unittest.TestCase):
             found = keyed(validate_vault(root))
             self.assertIn(("Intake", "case-conflict", "error"), found)
             self.assertIn(("Intake/" + INTAKE_NAME, "privacy-email-address", "error"), found)
-            self.assertTrue(bv.is_examples_root(root))
+            # Slice 3 (N10): examples mode needs the exact lowercase 'intake' folder,
+            # so this is a real vault (and gets config-missing too).
+            self.assertFalse(bv.is_examples_root(root))
+            self.assertIn(("_meta/publisher-config.json", "config-missing", "error"), found)
 
     def test_entries_differing_only_by_case(self):
         with vault({"projects/A.md": "---\ntitle: x\ndate: 2026-01-15\ntype: p\n"

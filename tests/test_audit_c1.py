@@ -253,16 +253,21 @@ class FenceTests(unittest.TestCase):
             ("```inline``` text", False, False),
             ("~~~", True, True),
             ("~~~python", True, True),
-            ("~~~ section break ~~~", True, False),
+            # Slice 3 (N11): a tilde fence's info string may hold spaces and tildes, so
+            # this opens a fence under CommonMark and the intake ban refuses it too.
+            ("~~~ section break ~~~", True, True),
         ]:
             with self.subTest(line=line):
                 self.assertEqual(bool(bv._FENCE_RE.match(line)), strict)
                 self.assertEqual(bool(bv._FENCE_LIKE_RE.match(line)), loose)
 
     def test_intake_body_not_swallowed(self):
-        body = "\n```inline``` text\n\n~~~ section break ~~~\n\n- more claims\n"
+        body = "\n```inline``` text\n\n- more claims\n"
         found = validate_intake_file(INTAKE_NAME, INTAKE + body, SCHEMAS["intake"])
         self.assertEqual(found, [])
+        tilde = INTAKE + "\n~~~ section break ~~~\n\n- more claims\n"
+        found = validate_intake_file(INTAKE_NAME, tilde, SCHEMAS["intake"])
+        self.assertEqual([f.rule for f in found], ["no-code-blocks"])
 
     def test_links_after_such_lines_are_checked(self):
         # Reversed in slice 2: under CommonMark "~~~ section break ~~~" opens a tilde

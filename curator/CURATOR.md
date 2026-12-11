@@ -63,8 +63,11 @@ fields:
 - `default`: the mode for anything the other fields do not cover (`review_hold`).
 
 Hold anything these rules name. When a rule is stricter than the checklist below, the rule
-wins; when the config is missing or unreadable, use `review_hold`. The validator does not read
-`approval`; it checks only the built-in rule in step 6, so following the config is your job.
+wins. When the config is missing or unreadable, the validator reports `config-missing` or
+`config-json` and makes every target unwritable, so no proposal can pass: report that finding
+to the human first and write no proposal until the config is fixed (do not try `review_hold`).
+The validator does not read `approval`; it checks only the built-in rule in step 6, so
+following the config is your job.
 
 ## Checklist
 
@@ -92,8 +95,8 @@ wins; when the config is missing or unreadable, use `review_hold`. The validator
    held.
 7. **Never target reserved paths**: `intake/` and below, `_meta/`, `.obsidian/`, `AGENTS.md`,
    `CLAUDE.md`, `START HERE.md`, `README.md`, `Dashboard.md`, or anything on the config's
-   `deny` list, nor an agent instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
-   `SKILL.md` and the like) in any folder. Targets must be inside the config's
+   `deny` list, nor an agent instruction file (`AGENTS.md`, `AGENTS.override.md`,
+   `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `SKILL.md` and the like) in any folder. Targets must be inside the config's
    `writable_roots`.
 8. **Stale or rejected proposals.** You never edit, re-status or delete an old proposal.
    - A `rejected` proposal: its events count as new (step 1). Build a new proposal for them.

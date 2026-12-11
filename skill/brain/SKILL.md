@@ -62,8 +62,9 @@ Frontmatter: exactly these five string fields, no others.
 
 Body: not empty. Under `## Claims`, one claim per line with its verification level
 (`reported_claim`, `verified_direct` or `contradiction`) and its source; optional background
-under `## Context`. No fenced code blocks and no HTML (put any angle-bracket text in
-backticks; a plain `<https://...>` link is fine). Summarise and cite instead of pasting.
+under `## Context`. No fenced code blocks, no HTML and no Obsidian `%%` comments (put any
+angle-bracket text in backticks; a plain `<https://...>` link is fine). Summarise and cite
+instead of pasting.
 
 If you retry a write, reuse the same filename and `event_id`; never create a second note for
 the same event.

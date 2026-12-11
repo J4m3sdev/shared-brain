@@ -360,8 +360,30 @@ def _reject_constant(_name: str):
     raise StrictJSONError("NaN and Infinity are not valid JSON")
 
 
+MAX_JSON_DEPTH = 64  # nesting limit for operations and config JSON, on every Python version
+_JSON_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.DOTALL)
+
+
+def _json_depth_ok(text: str) -> bool:
+    """False when arrays and objects nest deeper than MAX_JSON_DEPTH (strings skipped).
+    Checked before parsing, so the result never depends on the json module's recursion."""
+    depth = 0
+    for m in _JSON_TOKEN_RE.finditer(text):
+        token = m.group()
+        if token in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                return False
+        elif token in "]}":
+            depth -= 1
+    return True
+
+
 def _strict_json_loads(text: str) -> Any:
-    """json.loads that refuses duplicate member names at any depth and NaN/Infinity."""
+    """json.loads that refuses duplicate member names at any depth, NaN/Infinity, and
+    nesting deeper than MAX_JSON_DEPTH."""
+    if not _json_depth_ok(text):
+        raise StrictJSONError(f"nested deeper than {MAX_JSON_DEPTH} levels")
     return json.loads(text, object_pairs_hook=_unique_members, parse_constant=_reject_constant)
 
 
@@ -569,6 +591,14 @@ _SECRET_VALUE = (
     + r"{0,255}[A-Za-z])" + _VALUE_CHAR + r"{8})"
 )
 _B64URL = r"[A-Za-z0-9_-]"
+# A CommonMark email autolink <local@domain>. The domain may be a single label
+# (<local@host>), which the plain email pattern below would miss. The local part must
+# start with a letter or digit: '<!', '<?' and '</' always start HTML instead.
+_AUTOLINK_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL_AUTOLINK = (
+    r"<[A-Za-z0-9][A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]*" + _AT + _AUTOLINK_LABEL
+    + r"(?:" + _DOT + _AUTOLINK_LABEL + r")*>"
+)
 
 
 class _UrlCredentials:
@@ -630,8 +660,9 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
         re.compile(
             r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+" + _AT + r"[A-Za-z0-9-]{1,63}(?:" + _DOT
             + r"[A-Za-z0-9-]{1,63}){0,30}" + _DOT + r"[A-Za-z]{2,63}\b"
+            + r"|" + EMAIL_AUTOLINK
         ),
-        "email address",
+        "email address (also any <local@domain> email autolink)",
     ),
     PrivacyPattern(
         "url-credentials",
@@ -776,19 +807,16 @@ VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([^`\s]*)")
 _CLOSING_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 # Not a code decision: the intake ban on code also refuses fence-like lines at any
-# indentation. A tilde line must be a tilde run plus at most one word, so a
-# "~~~ section break ~~~" line is prose.
-_FENCE_LIKE_RE = re.compile(
-    r"^\s*(`{3,}(?=[^`]*$)|~{3,}(?=[ \t]*[^\s~]*[ \t]*$))\s*([^`\s]*)"
-)
+# indentation. Same shapes as _FENCE_RE, so "~~~ section break ~~~" (a tilde fence with
+# an info string, under CommonMark) is banned too.
+_FENCE_LIKE_RE = re.compile(r"^\s*(`{3,}(?=[^`]*$)|~{3,})\s*([^`\s]*)")
 _HTML_BLOCK_RE = re.compile(r"<[A-Za-z/!?]")
 # CommonMark autolinks (<scheme:...> and <local@domain>) are not HTML; they are masked
-# before the HTML check. Neither form can hold a space, '<' or '>'.
-_AUTOLINK_RE = re.compile(
-    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
-    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
-)
+# before the HTML check. Neither form can hold a space, '<' or '>'. An email autolink
+# must start with a letter or digit, so '<!--@x>', '<?x@y>' or '</x@y>', which a
+# renderer reads as an HTML block at the start of a line, is never masked. Every email
+# autolink is also a privacy-email-address hit (see EMAIL_AUTOLINK).
+_AUTOLINK_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|" + EMAIL_AUTOLINK)
 # Leading indentation plus any blockquote ('>') or list ('-', '*', '+', '1.', '1)')
 # markers. A fence shape after such a prefix, or after 4+ spaces, is not a fence this
 # validator recognizes, while a renderer may show it as code inside the container.
@@ -797,7 +825,8 @@ _CONTAINER_FENCE_RE = re.compile(_CONTAINER_PREFIX + r"(`{3,}(?=[^`]*$)|~{3,})")
 _CONTAINER_CLOSE_RE = re.compile(_CONTAINER_PREFIX + r"(`{3,}|~{3,})[ \t]*$")
 _CONTAINER_MARKER_RE = re.compile(r"^(?:>|[-*+][ \t]|[0-9]{1,9}[.)][ \t])")
 _TABLE_ROW_RE = re.compile(r"^ {0,3}\|")
-_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])\s")
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 REQUIRED_CLAIM_CELLS = ("claim", "source", "disposition")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
 
@@ -865,22 +894,47 @@ def _schema_findings(path: str, errors: list[str], key_lines: dict, rule: str) -
     return out
 
 
+def _is_blank(line: str) -> bool:
+    """CommonMark blank line: only spaces and tabs. A no-break or other Unicode space
+    is text, never blank and never indentation."""
+    return not line.strip(" \t")
+
+
+def _list_step(in_list: bool, line: str, prev_blank: bool) -> bool:
+    """Whether a list may still be open after this non-blank line. A list item opens
+    one; only an unindented line after a blank line, or a heading, surely closes it (an
+    unindented line right after item text can be a lazy continuation of it)."""
+    if _LIST_ITEM_RE.match(line):
+        return True
+    if line[:1] not in (" ", "\t") and (prev_blank or _HEADING_RE.match(line)):
+        return False
+    return in_list
+
+
 def _fence_ranges(lines: list[str]) -> list[tuple[int, int | None]]:
     """(open_index, close_index or None if never closed) per fenced code block.
 
-    Every check that decides what is code goes through this, so they all agree."""
+    Every check that decides what is code goes through this, so they all agree. A fence
+    line indented 1 to 3 spaces while a list may be open is not taken as a fence: a
+    renderer may put it inside the list item and close it when the item ends. It is
+    reported as ambiguous-fence instead (see _ambiguous_fence_findings)."""
     ranges: list[tuple[int, int | None]] = []
     fence, start = None, 0
+    in_list, prev_blank = False, True
     for i, line in enumerate(lines):
         if fence is None:
             m = _FENCE_RE.match(line)
-            if m:
-                fence, start = m.group(1), i
+            if m and not (in_list and line[:1] == " "):
+                fence, start, in_list = m.group(1), i, False
+            elif _is_blank(line):
+                prev_blank = True
+            else:
+                in_list, prev_blank = _list_step(in_list, line, prev_blank), False
             continue
         m = _CLOSING_FENCE_RE.match(line)
         if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
             ranges.append((start, i))
-            fence = None
+            fence, prev_blank = None, False
     if fence is not None:
         ranges.append((start, None))
     return ranges
@@ -979,11 +1033,13 @@ def _table_cells(row: str) -> list[str]:
 
 
 def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[Finding]:
-    """Raw HTML outside code in a note body: '<' plus a letter, '/', '!' or '?'
-    anywhere on a line (a comment, <style>, <script>, <details>, ...; also after a list
-    or blockquote marker or mid-line) can hide headings, claims or an operations block
-    from a reader while text tools still see them. One finding per line: html-comment
-    for '<!--', html-block for anything else.
+    """Hidden markup outside code in a note body. Raw HTML ('<' plus a letter, '/', '!'
+    or '?' anywhere on a line: a comment, <style>, <script>, <details>, ...; also after a
+    list or blockquote marker or mid-line) and Obsidian '%%' comments can hide headings,
+    claims or an operations block from a reader while text tools still see them. One
+    HTML finding per line: html-comment for '<!--' or a stray '-->' (the end of a
+    comment this validator did not see open), html-block for anything else; and
+    obsidian-comment for '%%'.
 
     `Code spans` and autolinks are masked first. A span may continue on the next line of
     a paragraph, so after a line with an unmatched backtick run the rest of that
@@ -992,13 +1048,17 @@ def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[
     findings: list[Finding] = []
     trust_spans = True
     for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True)):
-        if is_code or not line.strip():
+        if is_code or _is_blank(line):
             trust_spans = True
             continue
         masked = _mask_inline_code(line) if trust_spans else line
         trust_spans = trust_spans and "`" not in masked
+        if "%%" in masked:
+            findings.append(Finding(path, body_line + i, "obsidian-comment",
+                                    "Obsidian %% comments are not allowed here; they hide"
+                                    " text from readers", severity))
         masked = _AUTOLINK_RE.sub(lambda m: " " * len(m.group()), masked)
-        if "<!--" in masked:
+        if "<!--" in masked or "-->" in masked:
             findings.append(Finding(path, body_line + i, "html-comment",
                                     "HTML comments are not allowed here; write the text"
                                     " plainly", severity))
@@ -1060,15 +1120,58 @@ _READ_FLAGS = os.O_RDONLY | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC") | _flag("O_
 _DIR_FLAGS = os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC")
 # Where O_NOFOLLOW or dir_fd is missing (Windows), each component is lstat-checked
 # first and the file is opened by name; that leaves a small race the open cannot close.
-DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+DIR_FD_WALK = (hasattr(os, "O_NOFOLLOW") and {os.open, os.stat} <= os.supports_dir_fd
+               and os.scandir in os.supports_fd)
+
+
+class VaultRoot:
+    """A vault root opened once. With DIR_FD_WALK, fd is an O_DIRECTORY|O_NOFOLLOW
+    descriptor and every later lookup, listing and read goes through it, so the root
+    path is never opened again and a root swapped for a symlink midway is not followed.
+    Without it (Windows) fd is None and paths below root are lstat-checked by name.
+    Raises OSError when the root cannot be opened (a symlink gives ELOOP, or ENOTDIR on
+    Linux). Use it as a context manager, or call close()."""
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+        self.fd: int | None = os.open(self.path, _DIR_FLAGS) if DIR_FD_WALK else None
+        self._examples: bool | None = None
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self) -> VaultRoot:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    @property
+    def examples(self) -> bool:
+        if self._examples is None:
+            self._examples = _examples_layout(self)
+        return self._examples
+
+
+def _root_path(root) -> str:
+    return root.path if isinstance(root, VaultRoot) else os.fspath(root)
 
 
 def open_dir_nofollow(root, parts: list[str]) -> int:
-    """Open root, then each folder name in parts below it with O_NOFOLLOW through
-    directory file descriptors, and return the last folder's descriptor. A symlink on
-    the way raises OSError (ELOOP, or ENOTDIR on some systems). Needs DIR_FD_WALK; the
-    caller checks root itself for being a symlink."""
-    dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+    """Open each folder name in parts below root with O_NOFOLLOW through directory file
+    descriptors, and return the last folder's descriptor (a new one; the caller closes
+    it). root is a VaultRoot, whose descriptor is used and never reopened, or a path,
+    opened with O_DIRECTORY|O_NOFOLLOW. A symlink on the way, root included, raises
+    OSError (ELOOP, or ENOTDIR on some systems). Needs DIR_FD_WALK."""
+    parts = list(parts)
+    if isinstance(root, VaultRoot) and root.fd is not None:
+        if not parts:
+            return os.dup(root.fd)
+        dir_fd = os.open(parts.pop(0), _DIR_FLAGS, dir_fd=root.fd)
+    else:
+        dir_fd = os.open(_root_path(root), _DIR_FLAGS)
     try:
         for part in parts:
             next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
@@ -1087,7 +1190,7 @@ def _open_nofollow(path, root=None) -> int:
     O_NOFOLLOW through directory file descriptors, so a folder swapped for a symlink
     after the walk is refused, not followed. Without root only the final component is
     protected. Raises OSError, or _NotRegular for anything but a regular file."""
-    full = os.fspath(path) if root is None else os.path.join(root, *path.split("/"))
+    full = os.fspath(path) if root is None else os.path.join(_root_path(root), *path.split("/"))
     if not hasattr(os, "O_NOFOLLOW"):
         if root is not None and _vault_path_state(root, path) != "file":
             raise _NotRegular
@@ -1318,8 +1421,9 @@ RESERVED_TARGETS = ("intake/", "_meta/", ".obsidian/", "AGENTS.md", "CLAUDE.md",
                     "START HERE.md", "README.md", "Dashboard.md")
 # Agent instruction files are denied at any depth (projects/x/AGENTS.md too): a host
 # may later load an applied proposal's file as instructions.
-INSTRUCTION_FILES = ("agents.md", "claude.md", "gemini.md", "skill.md", ".cursorrules",
-                     "copilot-instructions.md", ".windsurfrules", "conventions.md")
+INSTRUCTION_FILES = ("agents.md", "agents.override.md", "claude.md", "claude.local.md",
+                     "gemini.md", "skill.md", ".cursorrules", "copilot-instructions.md",
+                     ".windsurfrules", "conventions.md")
 
 
 def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
@@ -1376,18 +1480,23 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
 
 
 def _table_rows(heading_line: int, content: list[str]) -> tuple[
-    list[tuple[int, str]], list[int]
+    list[tuple[int, str]], list[int], int | None
 ]:
-    """(rows, stray_lines) for the one pipe table of a section.
+    """(rows, stray_lines, open_end) for the one pipe table of a section.
 
     Rows are lines starting with '|' after at most 3 spaces; the table is the first run
     of them outside fenced code and ends at the first other line. stray_lines are every
     other line outside fenced code that holds a '|': an indented or list or quote
-    prefixed row, or a second table, which could spoof or hide the real table."""
+    prefixed row, or a second table, which could spoof or hide the real table.
+    open_end is the line right after the table when it is neither blank nor a heading:
+    GFM may render that line as one more table row."""
     rows: list[tuple[int, str]] = []
     stray: list[int] = []
-    done = False
+    done, open_end = False, None
     for k, (line, in_fence) in enumerate(zip(content, _fence_flags(content), strict=True)):
+        if rows and not done and not _TABLE_ROW_RE.match(line):
+            if in_fence or not (_is_blank(line) or _HEADING_RE.match(line)):
+                open_end = heading_line + 1 + k
         if in_fence:
             done = done or bool(rows)
             continue
@@ -1397,20 +1506,70 @@ def _table_rows(heading_line: int, content: list[str]) -> tuple[
         done = done or bool(rows)
         if "|" in line:
             stray.append(heading_line + 1 + k)
-    return rows, stray
+    return rows, stray, open_end
 
 
 def _vault_path_state(root, rel: str) -> str:
     """'symlink', 'missing', 'file', 'dir', 'other', 'blocked' or 'error' for a
-    vault-relative path, checking each component with lstat (never following a link).
+    vault-relative path, checking each component without ever following a link: through
+    directory descriptors below root (a VaultRoot or a path) with DIR_FD_WALK, by lstat
+    of each name otherwise.
 
     'blocked' means a component before the last exists but is not a folder; 'error'
     means the operating system refused a lookup (permissions, a name that is too long
-    or cannot be encoded). Only a missing component (ENOENT) is 'missing'. Never raises."""
+    or cannot be encoded, a root that cannot be opened). Only a missing component
+    (ENOENT) is 'missing'. Never raises."""
     if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
         return "error"
     parts = rel.split("/")
-    current = os.fspath(root)
+    if not DIR_FD_WALK:
+        return _path_state_by_name(_root_path(root), parts)
+    if isinstance(root, VaultRoot):
+        return _path_state_at(root.fd, parts)
+    try:
+        with VaultRoot(root) as handle:
+            return _path_state_at(handle.fd, parts)
+    except (OSError, ValueError):
+        return "error"
+
+
+def _mode_state(mode: int) -> str:
+    if stat.S_ISREG(mode):
+        return "file"
+    return "dir" if stat.S_ISDIR(mode) else "other"
+
+
+def _path_state_at(root_fd: int, parts: list[str]) -> str:
+    dir_fd = root_fd
+    try:
+        for i, part in enumerate(parts):
+            try:
+                mode = os.stat(part, dir_fd=dir_fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                return "missing"
+            if stat.S_ISLNK(mode):
+                return "symlink"
+            if i == len(parts) - 1:
+                return _mode_state(mode)
+            if not stat.S_ISDIR(mode):
+                return "blocked"
+            try:
+                next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            except OSError as e:  # swapped since the stat
+                return "symlink" if e.errno in (errno.ELOOP, errno.EMLINK) else "error"
+            if dir_fd != root_fd:
+                os.close(dir_fd)
+            dir_fd = next_fd
+    except (OSError, ValueError):
+        return "error"
+    finally:
+        if dir_fd != root_fd:
+            os.close(dir_fd)
+    return "error"  # no parts
+
+
+def _path_state_by_name(root: str, parts: list[str]) -> str:
+    current = root
     mode = 0
     for i, part in enumerate(parts):
         current = os.path.join(current, part)
@@ -1424,9 +1583,7 @@ def _vault_path_state(root, rel: str) -> str:
             return "symlink"
         if i < len(parts) - 1 and not stat.S_ISDIR(mode):
             return "blocked"
-    if stat.S_ISREG(mode):
-        return "file"
-    return "dir" if stat.S_ISDIR(mode) else "other"
+    return _mode_state(mode)
 
 
 def _op_fs_problem(vault_root, rel: str) -> tuple[str, str] | None:
@@ -1441,21 +1598,29 @@ def _op_fs_problem(vault_root, rel: str) -> tuple[str, str] | None:
         return "op-path", "has a parent component that exists but is not a folder"
     if state in ("dir", "other"):
         return "op-target-not-file", "exists but is not a regular file"
+    if ".." in rel.split("/"):
+        return "op-path", "must not contain a '..' segment"
+    if DIR_FD_WALK:
+        return None  # every existing component was checked below the root, unfollowed
     try:
-        target = (Path(vault_root) / rel).resolve()
-        inside = target.is_relative_to(Path(vault_root).resolve())
+        target = (Path(_root_path(vault_root)) / rel).resolve()
+        inside = target.is_relative_to(Path(_root_path(vault_root)).resolve())
     except (OSError, RuntimeError, ValueError):
         inside = False
     return None if inside else ("op-symlink", "resolves outside the vault")
 
 
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
-    rows, stray = _table_rows(heading_line, content)
+    rows, stray, open_end = _table_rows(heading_line, content)
     wanted = " | ".join(CLAIMS_COLUMNS)
     findings = [Finding(path, ln, "claims-table",
                         "a line with '|' outside the claims table; the section holds exactly"
                         " one table, rows indented at most 3 spaces, no list or quote markers")
                 for ln in stray]
+    if open_end is not None:
+        findings.append(Finding(path, open_end, "claims-table",
+                                "the claims table must be followed by a blank line or a"
+                                " heading; this line could render as another table row"))
     if not rows:
         return findings + [Finding(
             path, heading_line, "claims-table", f"section needs a table with columns: {wanted}"
@@ -1544,7 +1709,7 @@ def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> l
         return [Finding(path, line, "target-missing", f"operations[{i}]: target does not exist")]
     if state != "file" or not isinstance(op.get("expected_sha256"), str):
         return []  # reported by the path checks or the schema
-    data, problem = _read_nofollow(rel, os.fspath(vault_root))
+    data, problem = _read_nofollow(rel, vault_root)
     if problem is not None:
         return [Finding(path, line, "file-error",
                         f"operations[{i}]: target could not be read to check expected_sha256")]
@@ -1552,6 +1717,27 @@ def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> l
         return [Finding(path, line, "expected-hash-mismatch",
                         f"operations[{i}].expected_sha256 does not match the target file")]
     return []
+
+
+def _list_code_starts(lines: list[str], code: list[bool]) -> list[bool]:
+    """True where a line, outside any code, may start an indented code block inside a
+    list item: indented 6+ columns after a blank line while a list may be open. The real
+    threshold is the item's content column plus 4; 6 is the lowest it can be, so this
+    errs toward reporting."""
+    starts = [False] * len(lines)
+    in_list, prev_blank = False, True
+    for k, line in enumerate(lines):
+        if code[k]:
+            in_list, prev_blank = False, False
+            continue
+        if _is_blank(line):
+            prev_blank = True
+            continue
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        starts[k] = in_list and prev_blank and indent >= 6
+        in_list, prev_blank = _list_step(in_list, line, prev_blank), False
+    return starts
 
 
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
@@ -1569,9 +1755,10 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             findings.append(Finding(path, open_line, "operations-block",
                                     "the section holds no fenced block but the one json block"))
     code, fenced = _code_lines(content), _fence_flags(content)
+    nested = _list_code_starts(content, code)
     for k, line in enumerate(content):
-        if code[k] and not fenced[k] and line.strip() and not (k and code[k - 1]
-                                                               and not fenced[k - 1]):
+        if nested[k] or (code[k] and not fenced[k] and line.strip()
+                         and not (k and code[k - 1] and not fenced[k - 1])):
             findings.append(Finding(path, heading_line + 1 + k, "operations-block",
                                     "indented code is not allowed here; only the json block"))
     json_blocks = [b for b in blocks if b[1] == "json"]
@@ -1633,7 +1820,7 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
 def _provenance_findings(path: str, line: int, i: int, event: dict,
                          vault_root) -> list[Finding]:
     """The cited intake file must hash to source_sha256 and carry the same event_id."""
-    data, problem = _read_nofollow(event["intake_path"], os.fspath(vault_root))
+    data, problem = _read_nofollow(event["intake_path"], vault_root)
     if problem is not None:
         return [Finding(path, line, "source-event-path",
                         f"source_events[{i}].intake_path could not be read safely")]
@@ -1658,12 +1845,12 @@ def _provenance_findings(path: str, line: int, i: int, event: dict,
 def _auto_apply_claim_findings(path: str, sections: dict) -> list[Finding]:
     if "Claims & Provenance" not in sections:
         return []
-    rows, _ = _table_rows(*sections["Claims & Provenance"])
+    rows, _, _ = _table_rows(*sections["Claims & Provenance"])
     findings = []
-    for ln, row in rows[2:]:
+    for ln, row in rows[2:]:  # every rendered row (the table must end cleanly)
         cells = _table_cells(row)
         level = cells[1].strip("`") if len(cells) == len(CLAIMS_COLUMNS) else None
-        if level in VERIFICATION_LEVELS and level != "verified_direct":
+        if level != "verified_direct":
             findings.append(Finding(path, ln, "auto-apply-ineligible",
                                     "auto_apply needs every claim to be verified_direct"))
     return findings
@@ -1672,9 +1859,29 @@ def _auto_apply_claim_findings(path: str, sections: dict) -> list[Finding]:
 def validate_proposal_file(path, text: str, schema: dict, config: dict | None = None,
                            vault_root=None) -> list[Finding]:
     """Validate a proposal. config is the parsed publisher-config.json (deny list,
-    writable roots); vault_root enables the source_events existence check."""
-    path = str(path)
+    writable roots); vault_root (a path or VaultRoot) enables the file system checks.
+    Whenever a vault root is given without a config, the policy is resolved from that
+    vault as a vault run does: its config, or config-missing and nothing writable
+    unless it is an examples folder. A path root is opened once for this call."""
+    if vault_root is None or isinstance(vault_root, VaultRoot):
+        return _validate_proposal(str(path), text, schema, config, vault_root)
+    try:
+        handle = VaultRoot(vault_root)
+    except OSError:
+        return [Finding(".", 1, "unreadable", "the vault folder could not be opened safely;"
+                        " its files and config were not checked")] + _validate_proposal(
+            str(path), text, schema, config or _fail_closed(), None)
+    with handle:
+        return _validate_proposal(str(path), text, schema, config, handle)
+
+
+def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
+                       vault_root: VaultRoot | None) -> list[Finding]:
     findings: list[Finding] = _long_line_findings(path, text)
+    if vault_root is not None and config is None:
+        config, found = load_config(vault_root)
+        config, missing = _missing_config(vault_root, config)
+        findings += found + missing
     lines = _normalize(text).split("\n")
 
     m = PROPOSAL_NAME_RE.match(Path(path).name)
@@ -1795,7 +2002,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     if "Operations" in sections:
         # Live-target checks describe the vault before the edit, so they only apply
         # while the proposal still waits to be applied.
-        check_targets = (vault_root is not None and not is_examples_root(vault_root)
+        check_targets = (vault_root is not None and not vault_root.examples
                          and data.get("status") in ("pending", "held"))
         findings += _check_operations(
             path, *sections["Operations"], schema, config, vault_root, raw_hits,
@@ -1847,37 +2054,69 @@ def _case_conflicts(prefix: str, names: list[str]) -> list[Finding]:
     return findings
 
 
+def _entry_kind(entry: os.DirEntry) -> str:
+    """'link', 'dir', 'file' (regular), 'other' (pipe, socket, device) or 'error'."""
+    try:
+        if entry.is_symlink():
+            return "link"
+        if entry.is_dir(follow_symlinks=False):
+            return "dir"
+        return "file" if entry.is_file(follow_symlinks=False) else "other"
+    except OSError:
+        return "error"
+
+
+def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+    """(name, kind) for each entry of the folder at parts below root, listed through a
+    descriptor opened from root's with O_NOFOLLOW at every step (by name on Windows).
+    Raises OSError."""
+    if root.fd is None:
+        with os.scandir(os.path.join(root.path, *parts)) as it:
+            return [(e.name, _entry_kind(e)) for e in it]
+    fd = open_dir_nofollow(root, list(parts))
+    try:
+        with os.scandir(fd) as it:
+            return [(e.name, _entry_kind(e)) for e in it]
+    finally:
+        os.close(fd)
+
+
 def _walk_vault(root) -> VaultWalk:
-    """Walk the vault without following symlinks (so broken links and loops are
-    harmless). .git, .obsidian and .trash are skipped at the root only. A folder that
-    cannot be listed is an 'unreadable' error, and its readable siblings are still
-    walked. Never raises."""
-    walk = VaultWalk([], [], [], [])
-    stack = [(os.fspath(root), "")]
-    while stack:
-        folder, prefix = stack.pop()
+    """Walk the vault (a VaultRoot, or a path opened once here) without following
+    symlinks (so broken links and loops are harmless). .git, .obsidian and .trash are
+    skipped at the root only. A folder that cannot be listed is an 'unreadable' error,
+    and its readable siblings are still walked. Never raises."""
+    if not isinstance(root, VaultRoot):
         try:
-            with os.scandir(folder) as it:
-                entries = list(it)
+            with VaultRoot(root) as handle:
+                return _walk_vault(handle)
+        except OSError:
+            return VaultWalk([], [], [], [Finding(".", 1, "unreadable", "folder could not be"
+                                                  " read; nothing below it was checked")])
+    walk = VaultWalk([], [], [], [])
+    stack: list[tuple[tuple[str, ...], str]] = [((), "")]
+    while stack:
+        parts, prefix = stack.pop()
+        try:
+            entries = _list_dir(root, parts)
         except (OSError, ValueError):
             walk.findings.append(Finding(prefix.rstrip("/") or ".", 1, "unreadable",
                                          "folder could not be read; nothing below it was checked"))
             continue
-        walk.findings.extend(_case_conflicts(prefix, [e.name for e in entries]))
-        for entry in entries:
-            rel = prefix + entry.name
-            try:
-                if entry.is_symlink():
-                    walk.links.append(rel)
-                elif entry.is_dir(follow_symlinks=False):
-                    if not (not prefix and entry.name in _SKIP_DIRS):
-                        walk.dirs.append(rel)
-                        stack.append((entry.path, rel + "/"))
-                else:
-                    walk.files.append(rel)
-            except OSError:
+        walk.findings.extend(_case_conflicts(prefix, [name for name, _ in entries]))
+        for name, kind in entries:
+            rel = prefix + name
+            if kind == "error":
                 walk.findings.append(Finding(rel, 1, "unreadable",
                                              "entry could not be inspected; not checked"))
+            elif kind == "link":
+                walk.links.append(rel)
+            elif kind == "dir":
+                if not (not prefix and name in _SKIP_DIRS):
+                    walk.dirs.append(rel)
+                    stack.append((parts + (name,), rel + "/"))
+            else:
+                walk.files.append(rel)
     walk.files.sort()
     walk.links.sort()
     walk.dirs.sort()
@@ -1889,28 +2128,34 @@ EXAMPLES_MARKER = ".brain-examples"
 
 def is_examples_root(root) -> bool:
     """True only for an explicit examples folder: a regular EXAMPLES_MARKER file at the
-    root and nothing else there but a regular intake/ folder, an optional regular
-    README.md and the skipped folders (.git, .obsidian, .trash). Any symlink or any
-    other entry means a real vault, which gets every check. Never raises."""
-    seen = set()
+    root and nothing else there but a regular folder named exactly 'intake' (no case
+    variant), an optional regular README.md and the skipped folders (.git, .obsidian,
+    .trash). Any symlink or any other entry means a real vault, which gets every check.
+    root is a VaultRoot or a path (opened once here). Never raises."""
+    if isinstance(root, VaultRoot):
+        return root.examples
     try:
-        with os.scandir(root) as it:
-            for e in it:
-                if e.is_symlink():
-                    return False
-                if e.is_dir(follow_symlinks=False):
-                    if e.name in _SKIP_DIRS:
-                        continue
-                    if not _is_intake(e.name) or "intake" in seen:
-                        return False
-                    seen.add("intake")
-                elif e.is_file(follow_symlinks=False) and e.name in (EXAMPLES_MARKER,
-                                                                     "README.md"):
-                    seen.add(e.name)
-                else:
-                    return False
+        with VaultRoot(root) as handle:
+            return handle.examples
     except OSError:
         return False
+
+
+def _examples_layout(root: VaultRoot) -> bool:
+    try:
+        entries = _list_dir(root, ())
+    except (OSError, ValueError):
+        return False
+    seen = set()
+    for name, kind in entries:
+        if kind == "dir" and name in _SKIP_DIRS:
+            continue
+        if kind == "dir" and name == "intake" and "intake" not in seen:
+            seen.add("intake")
+        elif kind == "file" and name in (EXAMPLES_MARKER, "README.md"):
+            seen.add(name)
+        else:
+            return False
     return {"intake", EXAMPLES_MARKER} <= seen
 
 
@@ -1934,11 +2179,8 @@ def _first_symlink(root, rel: str) -> str | None:
     parts = rel.split("/")
     for i in range(1, len(parts) + 1):
         prefix = "/".join(parts[:i])
-        try:
-            if (Path(root) / prefix).is_symlink():
-                return prefix
-        except (OSError, ValueError):
-            return None
+        if _vault_path_state(root, prefix) == "symlink":
+            return prefix
     return None
 
 
@@ -1947,8 +2189,16 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
 
     Returns (None, []) only when there is no config at all. A config that exists but
     cannot be trusted (symlinked, unreadable, not UTF-8, invalid JSON, not an object,
-    or with bad writable_roots/deny) fails closed: nothing is writable.
+    or with bad writable_roots/deny) fails closed: nothing is writable. root is a
+    VaultRoot or a path (opened once here).
     """
+    if not isinstance(root, VaultRoot):
+        try:
+            with VaultRoot(root) as handle:
+                return load_config(handle)
+        except OSError:
+            return _fail_closed(), [Finding(CONFIG_PATH, 1, "config-json",
+                                            "the vault folder could not be opened safely")]
     state = _vault_path_state(root, CONFIG_PATH)
     if state == "missing":
         return None, []
@@ -1967,7 +2217,7 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         return _fail_closed(), [Finding(
             CONFIG_PATH, 1, "config-json", "config is not a readable regular file"
         )]
-    data, problem = _read_nofollow(CONFIG_PATH, os.fspath(root))
+    data, problem = _read_nofollow(CONFIG_PATH, root)
     if problem == "symlink":
         return _fail_closed(), [Finding(
             CONFIG_PATH, 1, "symlink", "symlinks are not allowed in a vault; not followed"
@@ -2018,7 +2268,9 @@ def _mask_inline_code(line: str) -> str:
     """Blank out `code spans` in linear time.
 
     A span opens with a run of N backticks and closes at the next run of exactly N.
-    """
+    A backtick after an odd number of backslashes is escaped (CommonMark): it is literal
+    text, blanked here, and only the rest of its run can open a span. Inside a span a
+    backslash is literal, so it never changes how a closing run is counted."""
     if "`" not in line:
         return line
     runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(line)]
@@ -2030,12 +2282,20 @@ def _mask_inline_code(line: str) -> str:
     i = 0
     while i < len(runs):
         start, end = runs[i]
-        same = by_length[end - start]
-        p = pointer[end - start]
+        slashes = 0
+        while start - slashes > 0 and line[start - slashes - 1] == "\\":
+            slashes += 1  # each backslash is counted once: only one run follows it
+        if slashes % 2:
+            chars[start] = " "  # escaped: a literal backtick, never an opener
+            start += 1
+        length = end - start
+        same = by_length.get(length, [])
+        p = pointer.get(length, 0)
         while p < len(same) and same[p] <= i:
             p += 1
-        pointer[end - start] = p
-        if p == len(same):
+        if length:
+            pointer[length] = p
+        if not length or p == len(same):
             i += 1
             continue
         close = same[p]
@@ -2054,7 +2314,7 @@ def _code_lines(lines: list[str]) -> list[bool]:
     container = None
     for line, in_fence in zip(lines, _fence_flags(lines), strict=True):
         if in_fence:
-            in_indented, prev_blank = False, False
+            in_indented, prev_blank, container = False, False, None
             flags.append(True)
             continue
         if container is not None:
@@ -2063,30 +2323,27 @@ def _code_lines(lines: list[str]) -> list[bool]:
                 container = None
                 flags.append(True)
                 continue
-            if not line.strip() or line[:1] in " \t" or _CONTAINER_MARKER_RE.match(line):
+            if _is_blank(line) or line[:1] in " \t" or _CONTAINER_MARKER_RE.match(line):
                 flags.append(True)
                 continue
             container = None
-        if not line.strip():
+        if _is_blank(line):
             flags.append(in_indented)
             prev_blank = True
             continue
         expanded = line.expandtabs(4)
-        indent = len(expanded) - len(expanded.lstrip())
+        indent = len(expanded) - len(expanded.lstrip(" "))  # ASCII only (CommonMark)
         if indent >= 4 and (in_indented or (prev_blank and not in_list)):
             in_indented, prev_blank = True, False
             flags.append(True)
             continue
-        in_indented, prev_blank = False, False
+        was_blank, in_indented, prev_blank = prev_blank, False, False
         m = _CONTAINER_FENCE_RE.match(line)
         if m:
             container = m.group(1)
             flags.append(True)
             continue
-        if _LIST_ITEM_RE.match(line):
-            in_list = True
-        elif indent == 0:
-            in_list = False
+        in_list = _list_step(in_list, line, was_blank)
         flags.append(False)
     return flags
 
@@ -2126,7 +2383,7 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
     return findings
 
 
-def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | None,
+def _check_intake_entry(root: VaultRoot, rel: str, sub: list[str], config: dict | None,
                         schemas: dict, events: dict | None = None) -> list[Finding]:
     """Everything under intake/ is looked at: notes, proposals, admin Markdown,
     placeholders, and misplaced files (which are checked as intake notes)."""
@@ -2135,7 +2392,7 @@ def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | Non
         return [Finding(rel, 1, "intake-layout",
                         "intake/ only holds Markdown intake notes and proposals; not read",
                         "warning")]
-    text, problems = _read_text_nofollow(rel, rel, os.fspath(root))
+    text, problems = _read_text_nofollow(rel, rel, root)
     if text is None:
         return problems
     if name == ".gitkeep":
@@ -2162,14 +2419,14 @@ def _check_intake_entry(root: Path, rel: str, sub: list[str], config: dict | Non
                     "warning")] + validate_intake_file(rel, text, schemas["intake"])
 
 
-def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None,
+def _check_vault_file(root: VaultRoot, rel: str, files: set[str], config: dict | None,
                       schemas: dict, examples: bool, events: dict | None = None) -> list[Finding]:
     parts = rel.split("/")
     if _is_intake(parts[0]):
         return _check_intake_entry(root, rel, parts[1:], config, schemas, events)
     if examples or not rel.endswith(".md"):
         return []  # attachments outside intake/ are ignored
-    text, problems = _read_text_nofollow(rel, rel, os.fspath(root))
+    text, problems = _read_text_nofollow(rel, rel, root)
     if text is None:
         return problems
 
@@ -2209,10 +2466,22 @@ def validate_vault(root) -> list[Finding]:
     """Validate a vault (or an examples root holding only intake/). Paths are vault-relative.
 
     A symlinked vault root is refused exactly as on the command line: one symlink
-    finding, nothing read."""
+    finding, nothing read. The root is then opened once (see VaultRoot) and never
+    reopened by name: the walk, the config and every read go through that handle."""
     if vault_root_symlink(os.fspath(root)) is not None or os.path.islink(root):
         return [symlink_finding(".", True)]
-    root = Path(root)
+    try:
+        handle = VaultRoot(root)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK) or os.path.islink(root):
+            return [symlink_finding(".", True)]
+        return [Finding(".", 1, "unreadable",
+                        "folder could not be read; nothing below it was checked")]
+    with handle:
+        return _validate_vault(handle)
+
+
+def _validate_vault(root: VaultRoot) -> list[Finding]:
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
     findings += missing
@@ -2231,7 +2500,7 @@ def validate_vault(root) -> list[Finding]:
             findings.append(Finding(rel, 1, "intake-layout",
                                     "dot-folders do not belong in intake/; their files are"
                                     " checked as misplaced intake notes", "warning"))
-    file_set, examples = set(walk.files), is_examples_root(root)
+    file_set, examples = set(walk.files), root.examples
     for rel in walk.files:
         try:
             findings += _check_vault_file(root, rel, file_set, config, schemas, examples,
@@ -2347,16 +2616,31 @@ def validate_single_file(path) -> list[Finding]:
     if link:
         shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
         return [symlink_finding(shown_link, link == root)]
-    if root is not None:
-        rel = os.path.relpath(norm, root).replace(os.sep, "/")
-        text, problems = _read_text_nofollow(rel, given, root)
-    else:
+    if root is None:
         text, problems = _read_text_nofollow(norm, given)
+        if text is None:
+            return problems
+        if is_intake:
+            return validate_intake_file(given, text, load_schema("intake"))
+        return validate_proposal_file(given, text, load_schema("proposal"))
+    try:
+        handle = VaultRoot(root)  # opened once; every later step goes through it
+    except OSError:
+        return [Finding(given, 1, "file-error",
+                        "the vault folder could not be opened safely; not read")]
+    with handle:
+        return _single_file_in_root(given, norm, handle, is_intake)
+
+
+def _single_file_in_root(given: str, norm: str, root: VaultRoot,
+                         is_intake: bool) -> list[Finding]:
+    rel = os.path.relpath(norm, root.path).replace(os.sep, "/")
+    text, problems = _read_text_nofollow(rel, given, root)
     if text is None:
         return problems
     if is_intake:
         return validate_intake_file(given, text, load_schema("intake"))
-    config, findings = load_config(root) if root else (None, [])
+    config, findings = load_config(root)
     config, missing = _missing_config(root, config)
     findings += missing
     # Show config paths the way vault runs do: relative to the root as the user wrote it.

@@ -6,12 +6,14 @@ brain_validate.py uses for intake notes. The vault root is opened once without
 following symlinks and every later step works relative to that handle: intake/ is
 locked, the event_id scan runs, and the note is written to a temporary file and then
 published under its final name with link(), which never replaces an existing file.
-Any finding refuses the write.
+Where link() is not available the write is refused: there is no fallback that could
+show a partial note under the final name. Any finding refuses the write.
 
 Exit codes: 0 written, already there with identical bytes, or a clean dry run;
 1 refused (findings, a different or unsafe file already there, a symlink, a missing
-intake/, a busy lock); 2 usage or internal error; 130 interrupted. Messages never
-repeat the values you passed, and paths are fixed display names ('vault', 'intake/...').
+intake/, a busy or failed lock, no link(), a failed folder sync); 2 usage or internal
+error; 130 interrupted. Messages never repeat the values you passed, and paths are fixed
+display names ('vault', 'intake/...').
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -47,9 +50,12 @@ WRITE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | bv._flag("O_NOFOLLOW")
                | bv._flag("O_CLOEXEC") | bv._flag("O_BINARY"))
 ROOT_FLAGS = (os.O_RDONLY | bv._flag("O_DIRECTORY") | bv._flag("O_NOFOLLOW")
               | bv._flag("O_CLOEXEC"))
-# link() is missing or refused on some file systems; then the note is created directly.
+# link() is missing or refused on some file systems; then nothing is published.
 _NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
             getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)}
+# fsync on a folder is refused by some file systems; any other error (EIO) is reported.
+_NO_DIR_SYNC = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", -1),
+                getattr(errno, "EOPNOTSUPP", -1)}
 # The agent slug ends up in the filename, so it is scanned with every privacy pattern
 # ignoring case (the slug is lowercase; some token patterns need capitals).
 # (A pattern that is not a plain regex is used as is; none of those fit a slug anyway.)
@@ -73,10 +79,35 @@ class UsageError(Exception):
 
 
 class Refused(Exception):
-    def __init__(self, findings: list[bv.Finding], path: str | None = None):
+    """published is True when the note's final name was already linked (a later step,
+    such as the folder sync, failed), so 'nothing written' would be wrong."""
+
+    def __init__(self, findings: list[bv.Finding], path: str | None = None,
+                 published: bool = False):
         super().__init__("refused")
         self.findings = findings
         self.path = path
+        self.published = published
+
+
+def _errno_name(e: OSError) -> str:
+    """A fixed error name (ENOLCK, EIO, ...) for messages; never the OS text or a path."""
+    return errno.errorcode.get(e.errno or 0, type(e).__name__)
+
+
+def lock_timeout() -> float:
+    """The lock wait in seconds: LOCK_TIMEOUT, or the test override, which must be a
+    finite number of 0 or more (nan, inf and negative values are a usage error)."""
+    raw = os.environ.get(LOCK_TIMEOUT_ENV)
+    if raw is None:
+        return LOCK_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        raise UsageError(f"{LOCK_TIMEOUT_ENV} must be a finite number of seconds, 0 or more")
+    return value
 
 
 class Parser(argparse.ArgumentParser):
@@ -248,11 +279,36 @@ class Intake:
     def open(self, name: str, flags: int) -> int:
         return os.open(self._name(name), flags, 0o644, **self._at(name))
 
-    def unlink(self, name: str) -> None:
+    def remove_own(self, name: str, ident: tuple[int, int]) -> None:
+        """Remove name only while it is still the regular file identified by ident
+        ((st_dev, st_ino) of a file this run created), checked just before the unlink.
+        Anything else at that name is left alone; a failure leaves a .tmp- file that the
+        validator reports as an intake-layout warning."""
         try:
-            os.unlink(self._name(name), **self._at(name))
+            now = self.stat(name)
+            if stat.S_ISREG(now.st_mode) and (now.st_dev, now.st_ino) == ident:
+                os.unlink(self._name(name), **self._at(name))
         except OSError:
             pass
+
+    def holds(self, name: str, ident: tuple[int, int]) -> bool:
+        """True when name is (not via a symlink) the regular file identified by ident."""
+        try:
+            now = self.stat(name)
+        except OSError:
+            return False
+        return stat.S_ISREG(now.st_mode) and (now.st_dev, now.st_ino) == ident
+
+    def taken(self, name: str) -> bool:
+        """True when anything (file, folder, symlink, ...) already has this name, or the
+        lookup fails for any reason but ENOENT."""
+        try:
+            self.stat(name)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def link(self, src: str, dst: str) -> None:
         if self.fd is None:
@@ -267,22 +323,23 @@ class Intake:
         return os.listdir(self.fd if self.fd is not None else self.path)
 
     def sync(self) -> None:
+        """fsync intake/. A file system that cannot sync a folder at all (EINVAL,
+        ENOTSUP, ...) is accepted, as the file itself was synced; any other error, such
+        as EIO, is raised."""
         if self.fd is not None:
             try:
                 os.fsync(self.fd)
-            except OSError:
-                pass  # some file systems cannot sync a folder; the file itself is synced
+            except OSError as e:
+                if e.errno not in _NO_DIR_SYNC:
+                    raise
 
     def lock(self, rel: str) -> None:
-        """Exclusive advisory lock on intake/, held until close(). Without fcntl or on a
-        file system that refuses flock, the write goes ahead unlocked (best effort)."""
+        """Exclusive advisory lock on intake/, held until close(). Without fcntl or
+        dir_fd (Windows) there is no lock (documented). Any flock error other than
+        contention (ENOLCK, EBADF, ...) refuses the write: it never goes ahead unlocked."""
         if fcntl is None or self.fd is None:
             return
-        try:
-            timeout = float(os.environ.get(LOCK_TIMEOUT_ENV, LOCK_TIMEOUT))
-        except ValueError:
-            timeout = LOCK_TIMEOUT
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + lock_timeout()
         while True:
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -293,8 +350,10 @@ class Intake:
                                               "another writer holds the intake/ lock; try"
                                               " again")], rel) from None
                 time.sleep(0.05)
-            except OSError:
-                return
+            except OSError as e:
+                raise Refused([bv.Finding(rel, 1, "lock-failed",
+                                          f"intake/ could not be locked ({_errno_name(e)});"
+                                          " nothing written")], rel) from None
 
 
 # --------------------------------------------------------------------------
@@ -347,82 +406,70 @@ def _compare_existing(intake: Intake, name: str, rel: str, data: bytes) -> str:
     raise _exists(rel)
 
 
-def _write_new(intake: Intake, name: str, data: bytes) -> int:
-    """Create name with O_EXCL|O_NOFOLLOW, write data and fsync; return the closed file's
-    inode. On failure the half-written file is removed and the error re-raised."""
-    fd = intake.open(name, WRITE_FLAGS)
+def _stage(intake: Intake, tmp: str, data: bytes) -> tuple[int, tuple[int, int]]:
+    """Create tmp with O_EXCL|O_NOFOLLOW, write data and fsync it. Returns the still open
+    descriptor and the file's identity (st_dev, st_ino). On failure only that file is
+    removed (if its identity is known) and the error re-raised."""
+    fd = intake.open(tmp, WRITE_FLAGS)
+    ident = None
     try:
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)
         _write_all(fd, data)
         os.fsync(fd)
-        inode = os.fstat(fd).st_ino
     except BaseException:
         os.close(fd)
-        intake.unlink(name)
+        if ident is not None:
+            intake.remove_own(tmp, ident)
         raise
-    os.close(fd)
-    return inode
+    return fd, ident
 
 
 def _publish(intake: Intake, name: str, rel: str, data: bytes) -> str:
-    """Write a temporary file, then link it to name (never replacing anything) and
-    remove the temporary name. Returns 'written' or 'identical'."""
+    """Stage the note in a temporary file, then link it to name (never replacing
+    anything) and remove the temporary name. The staged file's identity is held from
+    creation: it is checked before the link and again at the final name after it, and
+    cleanup removes only that file. Without link() nothing is published. Returns
+    'written' or 'identical'."""
     tmp = TMP_PREFIX + secrets.token_hex(8)
     try:
-        _write_new(intake, tmp, data)
+        fd, ident = _stage(intake, tmp, data)
     except OSError as e:
         raise Refused([bv.Finding(rel, 1, "file-error",
                                   f"note could not be written ({type(e).__name__})")],
                       rel) from None
     try:
-        intake.link(tmp, name)
-    except FileExistsError:
-        intake.unlink(tmp)
-        return _compare_existing(intake, name, rel, data)
-    except (OSError, NotImplementedError) as e:
-        intake.unlink(tmp)
-        if isinstance(e, OSError) and e.errno not in _NO_LINK:
+        if not intake.holds(tmp, ident):
+            raise Refused([bv.Finding(rel, 1, "file-error", "the staged note was replaced"
+                                      " before publishing; nothing published")], rel)
+        try:
+            intake.link(tmp, name)
+        except FileExistsError:
+            return _compare_existing(intake, name, rel, data)
+        except (OSError, NotImplementedError) as e:
+            if isinstance(e, NotImplementedError) or e.errno in _NO_LINK:
+                raise Refused([bv.Finding(rel, 1, "publish-unsupported",
+                                          "this file system does not support link(), so the"
+                                          " note cannot be published atomically; nothing"
+                                          " written")], rel) from None
             raise Refused([bv.Finding(rel, 1, "file-error",
                                       f"note could not be published ({type(e).__name__})")],
                           rel) from None
-        return _publish_direct(intake, name, rel, data)
-    except BaseException:
-        intake.unlink(tmp)
-        raise
-    intake.unlink(tmp)
-    intake.sync()
-    return "written"
-
-
-def _publish_direct(intake: Intake, name: str, rel: str, data: bytes) -> str:
-    """Fallback without link(): create the final name with O_EXCL. If writing fails, the
-    final name is removed only when it is still the file this run created."""
-    try:
-        fd = intake.open(name, WRITE_FLAGS)
-    except FileExistsError:
-        return _compare_existing(intake, name, rel, data)
-    except OSError as e:
-        raise Refused([bv.Finding(rel, 1, "file-error",
-                                  f"note could not be created ({type(e).__name__})")],
-                      rel) from None
-    try:
-        own = os.fstat(fd)
-        _write_all(fd, data)
-        os.fsync(fd)
-    except BaseException as e:
-        os.close(fd)
-        try:
-            now = intake.stat(name)
-            if (now.st_ino, now.st_dev) == (own.st_ino, own.st_dev):
-                intake.unlink(name)
-        except (OSError, UnboundLocalError):
-            pass
-        if isinstance(e, OSError):
+        if not intake.holds(name, ident):
             raise Refused([bv.Finding(rel, 1, "file-error",
-                                      f"note could not be written ({type(e).__name__})")],
-                          rel) from None
-        raise
-    os.close(fd)
-    intake.sync()
+                                      "the staged note was replaced while it was linked; the"
+                                      " final name does not hold this run's note")],
+                          rel, published=True)
+    finally:
+        os.close(fd)
+        intake.remove_own(tmp, ident)
+    try:
+        intake.sync()
+    except OSError as e:
+        raise Refused([bv.Finding(rel, 1, "sync-failed",
+                                  "the note was published but intake/ could not be synced"
+                                  f" ({_errno_name(e)}); it may not survive a crash. Run"
+                                  " again to confirm it")], rel, published=True) from None
     return "written"
 
 
@@ -433,6 +480,8 @@ def write_note(intake: Intake, rel: str, data: bytes, event_id: str) -> str:
     if _duplicate_event(intake.names(), name, event_id):
         raise Refused([bv.Finding(rel, 1, "duplicate-event-id",
                                   "another intake note already uses this event_id")], rel)
+    if intake.taken(name):  # a retry needs no staging (and no free space)
+        return _compare_existing(intake, name, rel, data)
     return _publish(intake, name, rel, data)
 
 
@@ -538,6 +587,7 @@ def _main(argv) -> int:
         args = parser.parse_args(argv)
     except SystemExit as e:
         return int(e.code or 0)
+    published = False
     try:
         status, rel, findings, note = run(args)
     except UsageError as e:
@@ -545,6 +595,7 @@ def _main(argv) -> int:
         return 2
     except Refused as r:
         status, rel, findings, note = "refused", r.path, bv.sort_findings(r.findings), None
+        published = r.published
     shown = None if rel is None else bv.safe_text(rel, None)
     if args.format == "json":
         out = {"path": shown, "status": status, "findings": [f.to_dict() for f in findings]}
@@ -554,7 +605,9 @@ def _main(argv) -> int:
     elif status == "refused":
         for f in findings:
             bv._emit(f.format(), sys.stdout)
-        bv._emit(f"brain_new_intake: refused, nothing written ({len(findings)} finding(s))",
+        summary = ("the note was published, but a later step failed" if published
+                   else "nothing written")
+        bv._emit(f"brain_new_intake: refused, {summary} ({len(findings)} finding(s))",
                  sys.stderr)
     elif status == "dry-run":
         bv._emit(shown, sys.stdout)
