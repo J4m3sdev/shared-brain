@@ -175,7 +175,7 @@ class ReservedTargetTests(unittest.TestCase):
         self.assertIn("op-not-writable", rules_of(found))
 
     def test_missing_config_in_examples_and_loose_files(self):
-        files = {"intake/" + INTAKE_NAME: INTAKE,
+        files = {"intake/" + INTAKE_NAME: INTAKE, ".brain-examples": "",
                  "intake/proposals/" + PROPOSAL_NAME: ops(op("create_file", "intake/x.md"))}
         found = vault_findings(files)
         self.assertNotIn("config-missing", rules_of(found))
@@ -356,7 +356,7 @@ class SemanticTests(unittest.TestCase):
         proposal = ops(op("append_under_heading", "projects/missing.md"),
                        op("create_file", TARGET))
         examples = {"intake/" + INTAKE_NAME: INTAKE, "intake/proposals/" + PROPOSAL_NAME:
-                    proposal}
+                    proposal, ".brain-examples": ""}
         self.assertEqual(vault_findings(examples), [])
         self.assertEqual(validate_proposal_file(PROPOSAL_NAME, proposal, SCHEMAS["proposal"],
                                                 CONFIG), [])

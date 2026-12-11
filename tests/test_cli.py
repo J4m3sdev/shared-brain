@@ -25,8 +25,13 @@ def run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
-def vault_with(files):
+def vault_with(files, config=True):
+    """A temporary vault holding files, plus the template config unless config is False
+    (every vault but an examples folder needs one)."""
     tmp = tempfile.TemporaryDirectory()
+    if config:
+        rel = "_meta/publisher-config.json"
+        files = {rel: (Path(TEMPLATE) / rel).read_text(encoding="utf-8"), **files}
     for rel, text in files.items():
         path = Path(tmp.name, rel)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +62,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("3 error(s), 0 warning(s)", err)
 
     def test_warnings_only_with_strict(self):
-        with vault_with({"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL}) as root:
+        examples = {"intake/proposals/2026-01-15-acme-website-status.md": PROPOSAL,
+                    ".brain-examples": ""}
+        with vault_with(examples, config=False) as root:
             code, out, _ = run(root)
             self.assertEqual(code, 0)
             self.assertIn("[source-event-missing] warning:", out)

@@ -257,7 +257,7 @@ class FenceTests(unittest.TestCase):
         ]:
             with self.subTest(line=line):
                 self.assertEqual(bool(bv._FENCE_RE.match(line)), strict)
-                self.assertEqual(bool(bv._ANY_FENCE_RE.match(line)), loose)
+                self.assertEqual(bool(bv._FENCE_LIKE_RE.match(line)), loose)
 
     def test_intake_body_not_swallowed(self):
         body = "\n```inline``` text\n\n~~~ section break ~~~\n\n- more claims\n"
@@ -265,9 +265,11 @@ class FenceTests(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_links_after_such_lines_are_checked(self):
+        # Reversed in slice 2: under CommonMark "~~~ section break ~~~" opens a tilde
+        # fence (its info string may hold tildes), so [[gone2]] is code and skipped.
         text = "```inline``` text\n[[gone1]]\n~~~ section break ~~~\n[[gone2]]\n"
         found = bv._link_findings("note.md", text, set())
-        self.assertEqual([f.line for f in found], [2, 4])
+        self.assertEqual([f.line for f in found], [2])
 
     def test_proposal_headings_and_table_not_swallowed(self):
         heading = "## Claims & Provenance\n\n"

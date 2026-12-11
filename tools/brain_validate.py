@@ -525,8 +525,22 @@ _IPV6_FORMS = "|".join([
 _AFTER_LABEL = "(?:" + "|".join(
     r"(?<=[G-Zg-z_]" + r"[A-Za-z0-9_]" * k + r"[:=])" for k in range(4)
 ) + ")"
-# Home folders whose second segment is a placeholder rather than a real account name.
-_HOME_PLACEHOLDER = r"(?i:user|you|name|example|username|me|alex|sam)(?![A-Za-z0-9])"
+# Home folders whose account segment is a placeholder rather than a real account name.
+# Only a whole segment counts: it must end at a slash, quote, space, closing bracket,
+# comma, semicolon, colon or the end (trailing emphasis underscores allowed), so
+# user_john and alex.jones are names.
+_HOME_PLACEHOLDER = (
+    r"(?i:user|you|name|example|username|me|alex|sam)_*(?=[/\\\"'`\s)\]>,;:]|$)"
+)
+_HOME_NAME = r"(?!" + _HOME_PLACEHOLDER + r")[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_HTTP_VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+# /home/<name>/<more> must start a token: start of line, or after whitespace, a quote,
+# a backtick, "=", ":" or a "(" that does not follow "]" (so not a Markdown link
+# target); and not right after an HTTP verb ("GET /home/feed/7" is a web route).
+_LINUX_HOME_START = (
+    r"(?:^|(?<=[\s\"'`=:])|(?<=\()(?<!\]\())"
+    + "".join(r"(?<!\b" + verb + r"\s)" for verb in _HTTP_VERBS)
+)
 _B64 = r"[A-Za-z0-9+/]"
 _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = (
@@ -683,8 +697,10 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "home-path",
         re.compile(
-            r"(?<![A-Za-z0-9])(?:/(?i:users|home)/|[A-Za-z]:[\\/](?i:users)[\\/])"
-            + r"(?!" + _HOME_PLACEHOLDER + r")[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+            # macOS /Users/<name> (case-sensitive; lowercase /users is a web route),
+            # Windows C:\\Users\\<name> (either slash), Linux /home/<name>/<more>.
+            r"(?<![A-Za-z0-9])(?:/Users/|[A-Za-z]:[\\/](?i:users)[\\/])" + _HOME_NAME
+            + r"|" + _LINUX_HOME_START + r"/home/" + _HOME_NAME + r"/[A-Za-z0-9._~-]"
         ),
         "home folder path that names a user account",
     ),
@@ -753,15 +769,34 @@ CLAIMS_COLUMNS = (
     "claim", "verification", "source", "learned_on", "true_as_of", "quote", "disposition"
 )
 VERIFICATION_LEVELS = ("reported_claim", "verified_direct", "contradiction")
-# A backtick fence's info string cannot contain a backtick (CommonMark), so
-# "```inline``` text" is not a fence.
+# The one fence recognizer (CommonMark): an opening or closing fence is indented 0-3
+# spaces. A backtick fence's info string cannot contain a backtick, so
+# "```inline``` text" is not a fence. A closing fence is a run of the opening
+# character at least as long as the opener, followed only by spaces or tabs.
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([^`\s]*)")
-# Any indentation: used to forbid code in intake and to skip links in code.
-# For intake bodies a tilde fence must be a tilde run plus at most one word, so a
+_CLOSING_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+# Not a code decision: the intake ban on code also refuses fence-like lines at any
+# indentation. A tilde line must be a tilde run plus at most one word, so a
 # "~~~ section break ~~~" line is prose.
-_ANY_FENCE_RE = re.compile(
+_FENCE_LIKE_RE = re.compile(
     r"^\s*(`{3,}(?=[^`]*$)|~{3,}(?=[ \t]*[^\s~]*[ \t]*$))\s*([^`\s]*)"
 )
+_HTML_BLOCK_RE = re.compile(r"<[A-Za-z/!?]")
+# CommonMark autolinks (<scheme:...> and <local@domain>) are not HTML; they are masked
+# before the HTML check. Neither form can hold a space, '<' or '>'.
+_AUTOLINK_RE = re.compile(
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+)
+# Leading indentation plus any blockquote ('>') or list ('-', '*', '+', '1.', '1)')
+# markers. A fence shape after such a prefix, or after 4+ spaces, is not a fence this
+# validator recognizes, while a renderer may show it as code inside the container.
+_CONTAINER_PREFIX = r"^(?:[ \t]*(?:>|[-*+](?=[ \t])|[0-9]{1,9}[.)](?=[ \t])))*[ \t]*"
+_CONTAINER_FENCE_RE = re.compile(_CONTAINER_PREFIX + r"(`{3,}(?=[^`]*$)|~{3,})")
+_CONTAINER_CLOSE_RE = re.compile(_CONTAINER_PREFIX + r"(`{3,}|~{3,})[ \t]*$")
+_CONTAINER_MARKER_RE = re.compile(r"^(?:>|[-*+][ \t]|[0-9]{1,9}[.)][ \t])")
+_TABLE_ROW_RE = re.compile(r"^ {0,3}\|")
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])\s")
 REQUIRED_CLAIM_CELLS = ("claim", "source", "disposition")
 _PRIVACY_BY_NAME = {p.name: p for p in PRIVACY_PATTERNS}
@@ -830,37 +865,80 @@ def _schema_findings(path: str, errors: list[str], key_lines: dict, rule: str) -
     return out
 
 
-def _is_closing_fence(line: str, fence: str) -> bool:
-    s = line.strip()
-    return bool(s) and set(s) == {fence[0]} and len(s) >= len(fence)
+def _fence_ranges(lines: list[str]) -> list[tuple[int, int | None]]:
+    """(open_index, close_index or None if never closed) per fenced code block.
+
+    Every check that decides what is code goes through this, so they all agree."""
+    ranges: list[tuple[int, int | None]] = []
+    fence, start = None, 0
+    for i, line in enumerate(lines):
+        if fence is None:
+            m = _FENCE_RE.match(line)
+            if m:
+                fence, start = m.group(1), i
+            continue
+        m = _CLOSING_FENCE_RE.match(line)
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            ranges.append((start, i))
+            fence = None
+    if fence is not None:
+        ranges.append((start, None))
+    return ranges
 
 
-def _fenced_blocks(
-    lines: list[str], offset: int = 1, any_indent: bool = False
-) -> list[tuple[int, str, list[str], bool]]:
+def _fence_flags(lines: list[str]) -> list[bool]:
+    """True for each line of a fenced code block, fences included."""
+    flags = [False] * len(lines)
+    for start, end in _fence_ranges(lines):
+        stop = len(lines) if end is None else end + 1
+        flags[start:stop] = [True] * (stop - start)
+    return flags
+
+
+def _fenced_blocks(lines: list[str], offset: int = 1) -> list[tuple[int, str, list[str], bool]]:
     """Return (open_line, info, content_lines, closed) per fenced block.
 
-    offset is the 1-based line number of lines[0]. With any_indent, fences
-    indented by 4+ spaces (for example inside list items) count too.
-    """
-    fence_re = _ANY_FENCE_RE if any_indent else _FENCE_RE
-    blocks, i = [], 0
-    while i < len(lines):
-        m = fence_re.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        start, fence, content, closed = i, m.group(1), [], False
-        i += 1
-        while i < len(lines):
-            if _is_closing_fence(lines[i], fence):
-                closed = True
-                break
-            content.append(lines[i])
-            i += 1
-        blocks.append((start + offset, m.group(2).lower(), content, closed))
-        i += 1
+    offset is the 1-based line number of lines[0]."""
+    blocks = []
+    for start, end in _fence_ranges(lines):
+        info = _FENCE_RE.match(lines[start]).group(2).lower()
+        content = lines[start + 1:len(lines) if end is None else end]
+        blocks.append((start + offset, info, content, end is not None))
     return blocks
+
+
+def _fence_like_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """(open, last) 1-based lines of each fence-like block at any indentation (intake
+    ban); last is the closing line, or the last line when it is never closed."""
+    found, fence, start = [], None, 0
+    for i, line in enumerate(lines, 1):
+        s = line.strip()
+        if fence is not None:
+            if s and set(s) == {fence[0]} and len(s) >= len(fence):
+                found.append((start, i))
+                fence = None
+            continue
+        m = _FENCE_LIKE_RE.match(line)
+        if m:
+            fence, start = m.group(1), i
+    if fence is not None:
+        found.append((start, len(lines)))
+    return found
+
+
+def _ambiguous_fence_findings(path: str, body: str, body_line: int, severity: str,
+                              skip=frozenset()) -> list[Finding]:
+    """A fence shape that is not a recognized fence: indented 4+ spaces, or after a list
+    or blockquote marker. Renderers may show it as code that this validator reads as
+    text, so it is rejected rather than guessed at. skip holds file line numbers."""
+    lines = body.split("\n")
+    return [
+        Finding(path, body_line + i, "ambiguous-fence",
+                "fence inside a list, blockquote or indented block; use a fence indented at"
+                " most 3 spaces outside any list or quote", severity)
+        for i, (line, fenced) in enumerate(zip(lines, _fence_flags(lines), strict=True))
+        if not fenced and body_line + i not in skip and _CONTAINER_FENCE_RE.match(line)
+    ]
 
 
 def _sections(lines: list[str], offset: int) -> tuple[
@@ -872,10 +950,11 @@ def _sections(lines: list[str], offset: int) -> tuple[
     """
     sections: dict[str, tuple[int, list[str]]] = {}
     duplicates: list[tuple[int, str]] = []
-    current = fence = None
+    current = None
+    in_fence = _fence_flags(lines)
     for i, line in enumerate(lines):
         ln = i + offset
-        if fence is None and not _FENCE_RE.match(line) and re.match(r"^#{1,2} ", line):
+        if not in_fence[i] and re.match(r"^#{1,2} ", line):
             current = None
             if line.startswith("## "):
                 title = line[3:].strip().rstrip("#").strip()
@@ -885,12 +964,6 @@ def _sections(lines: list[str], offset: int) -> tuple[
                     sections[title] = (ln, [])
                     current = title
             continue
-        if fence is None:
-            m = _FENCE_RE.match(line)
-            if m:
-                fence = m.group(1)
-        elif _is_closing_fence(line, fence):
-            fence = None
         if current is not None:
             sections[current][1].append(line)
     return sections, duplicates
@@ -905,17 +978,35 @@ def _table_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
 
 
-def _html_comment_findings(path: str, body: str, body_line: int,
-                           severity: str) -> list[Finding]:
-    """'<!--' outside code in a note body: a comment can hide headings or an operations
-    block from a reader while text tools still see them."""
+def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[Finding]:
+    """Raw HTML outside code in a note body: '<' plus a letter, '/', '!' or '?'
+    anywhere on a line (a comment, <style>, <script>, <details>, ...; also after a list
+    or blockquote marker or mid-line) can hide headings, claims or an operations block
+    from a reader while text tools still see them. One finding per line: html-comment
+    for '<!--', html-block for anything else.
+
+    `Code spans` and autolinks are masked first. A span may continue on the next line of
+    a paragraph, so after a line with an unmatched backtick run the rest of that
+    paragraph is checked without masking code spans."""
     lines = body.split("\n")
-    return [
-        Finding(path, body_line + i, "html-comment",
-                "HTML comments are not allowed here; write the text plainly", severity)
-        for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True))
-        if not is_code and "<!--" in line
-    ]
+    findings: list[Finding] = []
+    trust_spans = True
+    for i, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True)):
+        if is_code or not line.strip():
+            trust_spans = True
+            continue
+        masked = _mask_inline_code(line) if trust_spans else line
+        trust_spans = trust_spans and "`" not in masked
+        masked = _AUTOLINK_RE.sub(lambda m: " " * len(m.group()), masked)
+        if "<!--" in masked:
+            findings.append(Finding(path, body_line + i, "html-comment",
+                                    "HTML comments are not allowed here; write the text"
+                                    " plainly", severity))
+        elif _HTML_BLOCK_RE.search(masked):
+            findings.append(Finding(path, body_line + i, "html-block",
+                                    "raw HTML is not allowed here; put angle-bracket text in"
+                                    " backticks", severity))
+    return findings
 
 
 def _privacy_findings(path: str, text: str, hits=None) -> list[Finding]:
@@ -969,7 +1060,24 @@ _READ_FLAGS = os.O_RDONLY | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC") | _flag("O_
 _DIR_FLAGS = os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC")
 # Where O_NOFOLLOW or dir_fd is missing (Windows), each component is lstat-checked
 # first and the file is opened by name; that leaves a small race the open cannot close.
-_DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def open_dir_nofollow(root, parts: list[str]) -> int:
+    """Open root, then each folder name in parts below it with O_NOFOLLOW through
+    directory file descriptors, and return the last folder's descriptor. A symlink on
+    the way raises OSError (ELOOP, or ENOTDIR on some systems). Needs DIR_FD_WALK; the
+    caller checks root itself for being a symlink."""
+    dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+    try:
+        for part in parts:
+            next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
 
 
 def _open_nofollow(path, root=None) -> int:
@@ -986,14 +1094,10 @@ def _open_nofollow(path, root=None) -> int:
         if not stat.S_ISREG(os.lstat(full).st_mode):
             raise _NotRegular
         fd = os.open(full, _READ_FLAGS)
-    elif root is not None and _DIR_FD_WALK:
+    elif root is not None and DIR_FD_WALK:
         parts = path.split("/")
-        dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+        dir_fd = open_dir_nofollow(root, parts[:-1])
         try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = next_fd
             fd = os.open(parts[-1], _READ_FLAGS, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
@@ -1108,7 +1212,8 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
 
     raw_hits = scan_privacy(text)
     findings += _privacy_findings(path, text, raw_hits)
-    for open_line, _, _, _ in _fenced_blocks(lines, any_indent=True):
+    fence_like = _fence_like_ranges(lines)
+    for open_line, _ in fence_like:
         findings.append(Finding(
             path,
             open_line,
@@ -1122,6 +1227,12 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     key_lines = _key_lines(lines)
     findings += _frontmatter_privacy_findings(path, data, key_lines, body_line - 2, raw_hits)
     findings += _schema_findings(path, validate_schema(data, schema), key_lines, "intake-schema")
+    for key in ("source", "scope"):
+        value = data.get(key)
+        if isinstance(value, str) and value and not value.strip():
+            # The schema's ASCII \S accepts a no-break space; Unicode whitespace is blank too.
+            findings.append(Finding(path, key_lines.get(key, 1), "intake-schema",
+                                    f"$.{key}: must contain a non-whitespace character"))
 
     value = data.get("date")
     looks_like_date = isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
@@ -1148,7 +1259,9 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
         findings.append(Finding(
             path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
         ))
-    findings += _html_comment_findings(path, body, body_line, "warning")
+    findings += _html_findings(path, body, body_line, "warning")
+    banned = {ln for start, last in fence_like for ln in range(start, last + 1)}
+    findings += _ambiguous_fence_findings(path, body, body_line, "warning", banned)
     return findings
 
 
@@ -1203,6 +1316,10 @@ def _bad_path_char(c: str) -> bool:
 # only add to this. Folder entries cover everything below them. Matching ignores case.
 RESERVED_TARGETS = ("intake/", "_meta/", ".obsidian/", "AGENTS.md", "CLAUDE.md",
                     "START HERE.md", "README.md", "Dashboard.md")
+# Agent instruction files are denied at any depth (projects/x/AGENTS.md too): a host
+# may later load an applied proposal's file as instructions.
+INSTRUCTION_FILES = ("agents.md", "claude.md", "gemini.md", "skill.md", ".cursorrules",
+                     "copilot-instructions.md", ".windsurfrules", "conventions.md")
 
 
 def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
@@ -1210,6 +1327,8 @@ def _reserved_problem(norm: str, config: dict | None) -> list[tuple[str, str]]:
     deny = tuple(config.get("deny", [])) if config else ()
     if any(_path_under(key, entry) for entry in RESERVED_TARGETS + deny):
         return [("op-denied", "targets a reserved or denied path")]
+    if key.rsplit("/", 1)[-1] in INSTRUCTION_FILES:
+        return [("op-denied", "targets an agent instruction file")]
     return []
 
 
@@ -1256,29 +1375,29 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
     return problems
 
 
-def _table_rows(heading_line: int, content: list[str]) -> list[tuple[int, str]]:
-    """Rows of the first pipe table in a section, skipping fenced code blocks.
+def _table_rows(heading_line: int, content: list[str]) -> tuple[
+    list[tuple[int, str]], list[int]
+]:
+    """(rows, stray_lines) for the one pipe table of a section.
 
-    The table ends at the first line that is not a table row (a blank line, usually).
-    """
+    Rows are lines starting with '|' after at most 3 spaces; the table is the first run
+    of them outside fenced code and ends at the first other line. stray_lines are every
+    other line outside fenced code that holds a '|': an indented or list or quote
+    prefixed row, or a second table, which could spoof or hide the real table."""
     rows: list[tuple[int, str]] = []
-    fence = None
-    for k, line in enumerate(content):
-        if fence is not None:
-            if _is_closing_fence(line, fence):
-                fence = None
+    stray: list[int] = []
+    done = False
+    for k, (line, in_fence) in enumerate(zip(content, _fence_flags(content), strict=True)):
+        if in_fence:
+            done = done or bool(rows)
             continue
-        m = _FENCE_RE.match(line)
-        if m:
-            if rows:
-                break
-            fence = m.group(1)
-            continue
-        if line.strip().startswith("|"):
+        if not done and _TABLE_ROW_RE.match(line):
             rows.append((heading_line + 1 + k, line.strip()))
-        elif rows:
-            break
-    return rows
+            continue
+        done = done or bool(rows)
+        if "|" in line:
+            stray.append(heading_line + 1 + k)
+    return rows, stray
 
 
 def _vault_path_state(root, rel: str) -> str:
@@ -1331,26 +1450,29 @@ def _op_fs_problem(vault_root, rel: str) -> tuple[str, str] | None:
 
 
 def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Finding]:
-    rows = _table_rows(heading_line, content)
+    rows, stray = _table_rows(heading_line, content)
     wanted = " | ".join(CLAIMS_COLUMNS)
+    findings = [Finding(path, ln, "claims-table",
+                        "a line with '|' outside the claims table; the section holds exactly"
+                        " one table, rows indented at most 3 spaces, no list or quote markers")
+                for ln in stray]
     if not rows:
-        return [Finding(
+        return findings + [Finding(
             path, heading_line, "claims-table", f"section needs a table with columns: {wanted}"
         )]
     header_line, header = rows[0]
     if tuple(c.lower() for c in _table_cells(header)) != CLAIMS_COLUMNS:
-        return [Finding(
+        return findings + [Finding(
             path, header_line, "claims-table", f"table columns must be exactly: {wanted}"
         )]
     separator = _table_cells(rows[1][1]) if len(rows) > 1 else []
     if len(separator) != len(CLAIMS_COLUMNS) or not all(
         re.fullmatch(r":?-+:?", cell) for cell in separator
     ):
-        return [Finding(path, header_line, "claims-table",
-                        "table needs a separator row of 7 cells like | --- |")]
+        return findings + [Finding(path, header_line, "claims-table",
+                                   "table needs a separator row of 7 cells like | --- |")]
     if len(rows) < 3:
-        return [Finding(path, header_line, "claims-table", "table has no claim rows")]
-    findings = []
+        return findings + [Finding(path, header_line, "claims-table", "table has no claim rows")]
     for ln, row in rows[2:]:
         cells = _table_cells(row)
         if len(cells) != len(CLAIMS_COLUMNS):
@@ -1442,6 +1564,16 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             findings.append(Finding(
                 path, open_line, "operations-block", "code fence is never closed"
             ))
+    for open_line, info, _, _ in blocks:
+        if info != "json":
+            findings.append(Finding(path, open_line, "operations-block",
+                                    "the section holds no fenced block but the one json block"))
+    code, fenced = _code_lines(content), _fence_flags(content)
+    for k, line in enumerate(content):
+        if code[k] and not fenced[k] and line.strip() and not (k and code[k - 1]
+                                                               and not fenced[k - 1]):
+            findings.append(Finding(path, heading_line + 1 + k, "operations-block",
+                                    "indented code is not allowed here; only the json block"))
     json_blocks = [b for b in blocks if b[1] == "json"]
     if len(json_blocks) != 1:
         findings.append(Finding(
@@ -1526,7 +1658,7 @@ def _provenance_findings(path: str, line: int, i: int, event: dict,
 def _auto_apply_claim_findings(path: str, sections: dict) -> list[Finding]:
     if "Claims & Provenance" not in sections:
         return []
-    rows = _table_rows(*sections["Claims & Provenance"])
+    rows, _ = _table_rows(*sections["Claims & Provenance"])
     findings = []
     for ln, row in rows[2:]:
         cells = _table_cells(row)
@@ -1658,9 +1790,13 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     auto_apply = data.get("mode") == "auto_apply"
     if auto_apply:
         findings += _auto_apply_claim_findings(path, sections)
-    findings += _html_comment_findings(path, body, body_line, "error")
+    findings += _html_findings(path, body, body_line, "error")
+    findings += _ambiguous_fence_findings(path, body, body_line, "error")
     if "Operations" in sections:
-        check_targets = vault_root is not None and not is_examples_root(vault_root)
+        # Live-target checks describe the vault before the edit, so they only apply
+        # while the proposal still waits to be applied.
+        check_targets = (vault_root is not None and not is_examples_root(vault_root)
+                         and data.get("status") in ("pending", "held"))
         findings += _check_operations(
             path, *sections["Operations"], schema, config, vault_root, raw_hits,
             auto_apply=auto_apply, check_targets=check_targets,
@@ -1748,27 +1884,40 @@ def _walk_vault(root) -> VaultWalk:
     return walk
 
 
+EXAMPLES_MARKER = ".brain-examples"
+
+
 def is_examples_root(root) -> bool:
-    """True for a folder holding only intake/ (with intake/proposals/), like an examples set."""
+    """True only for an explicit examples folder: a regular EXAMPLES_MARKER file at the
+    root and nothing else there but a regular intake/ folder, an optional regular
+    README.md and the skipped folders (.git, .obsidian, .trash). Any symlink or any
+    other entry means a real vault, which gets every check. Never raises."""
+    seen = set()
     try:
         with os.scandir(root) as it:
-            dirs = [e.name for e in it
-                    if e.is_dir(follow_symlinks=False) and e.name not in _SKIP_DIRS]
+            for e in it:
+                if e.is_symlink():
+                    return False
+                if e.is_dir(follow_symlinks=False):
+                    if e.name in _SKIP_DIRS:
+                        continue
+                    if not _is_intake(e.name) or "intake" in seen:
+                        return False
+                    seen.add("intake")
+                elif e.is_file(follow_symlinks=False) and e.name in (EXAMPLES_MARKER,
+                                                                     "README.md"):
+                    seen.add(e.name)
+                else:
+                    return False
     except OSError:
         return False
-    return (len(dirs) == 1 and _is_intake(dirs[0])
-            and _vault_path_state(root, dirs[0] + "/proposals") == "dir")
-
-
-def has_standard_folders(root) -> bool:
-    """True for a full vault: one with _meta/, _index/, templates/ or a canonical folder."""
-    return any(_vault_path_state(root, name) == "dir"
-               for name in ("_meta", "_index", "templates") + CANONICAL_FOLDERS)
+    return {"intake", EXAMPLES_MARKER} <= seen
 
 
 def _missing_config(root, config: dict | None) -> tuple[dict | None, list[Finding]]:
-    """A full vault without a config fails closed; examples and loose files do not."""
-    if config is None and root is not None and has_standard_folders(root):
+    """Every vault root that is not an examples folder needs the config; without it
+    nothing is writable. Examples folders and loose files need none."""
+    if config is None and root is not None and not is_examples_root(root):
         return _fail_closed(), [Finding(CONFIG_PATH, 1, "config-missing",
                                         "a vault needs _meta/publisher-config.json; nothing is"
                                         " writable without it")]
@@ -1896,22 +2045,28 @@ def _mask_inline_code(line: str) -> str:
 
 
 def _code_lines(lines: list[str]) -> list[bool]:
-    """Flag lines that are code: fenced blocks at any indentation, and indented
-    (4+ spaces) code blocks that start after a blank line outside a list."""
+    """Flag lines that are code: fenced blocks (see _fence_ranges), indented (4+
+    spaces) code blocks that start after a blank line outside a list, and a fence inside
+    a list item or blockquote (an ambiguous-fence in intake and proposals) up to its
+    closing fence or the first unindented line without a list or quote marker."""
     flags: list[bool] = []
-    fence = None
     prev_blank, in_list, in_indented = True, False, False
-    for line in lines:
-        if fence is not None:
-            flags.append(True)
-            if _is_closing_fence(line, fence):
-                fence = None
-            continue
-        m = _ANY_FENCE_RE.match(line)
-        if m:
-            fence, in_indented, prev_blank = m.group(1), False, False
+    container = None
+    for line, in_fence in zip(lines, _fence_flags(lines), strict=True):
+        if in_fence:
+            in_indented, prev_blank = False, False
             flags.append(True)
             continue
+        if container is not None:
+            m = _CONTAINER_CLOSE_RE.match(line)
+            if m and m.group(1)[0] == container[0] and len(m.group(1)) >= len(container):
+                container = None
+                flags.append(True)
+                continue
+            if not line.strip() or line[:1] in " \t" or _CONTAINER_MARKER_RE.match(line):
+                flags.append(True)
+                continue
+            container = None
         if not line.strip():
             flags.append(in_indented)
             prev_blank = True
@@ -1923,6 +2078,11 @@ def _code_lines(lines: list[str]) -> list[bool]:
             flags.append(True)
             continue
         in_indented, prev_blank = False, False
+        m = _CONTAINER_FENCE_RE.match(line)
+        if m:
+            container = m.group(1)
+            flags.append(True)
+            continue
         if _LIST_ITEM_RE.match(line):
             in_list = True
         elif indent == 0:
@@ -2046,7 +2206,12 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
 
 
 def validate_vault(root) -> list[Finding]:
-    """Validate a vault (or an examples root holding only intake/). Paths are vault-relative."""
+    """Validate a vault (or an examples root holding only intake/). Paths are vault-relative.
+
+    A symlinked vault root is refused exactly as on the command line: one symlink
+    finding, nothing read."""
+    if vault_root_symlink(os.fspath(root)) is not None or os.path.islink(root):
+        return [symlink_finding(".", True)]
     root = Path(root)
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
@@ -2134,6 +2299,26 @@ def _symlink_below(start: str, paths: list[str]) -> str | None:
     return None
 
 
+def symlink_finding(shown: str, is_root: bool) -> Finding:
+    if is_root:
+        return Finding(shown, 1, "symlink",
+                       "the vault folder is a symlink; not followed. Pass the real folder")
+    return Finding(shown, 1, "symlink", "file or folder is a symlink; not followed")
+
+
+def vault_root_symlink(given: str) -> str | None:
+    """The shown path of a symlink at or below a folder argument, checked on the path
+    as given and lexically normalized, from the logical working folder ($PWD).
+    Folders above the vault root (such as /tmp on macOS) are not looked at."""
+    cwd = _logical_cwd()
+    original = given if os.path.isabs(given) else os.path.join(cwd, given)
+    root = os.path.normpath(original)
+    link = _symlink_below(root, [original, root])
+    if link is None:
+        return None
+    return link if os.path.isabs(given) else os.path.relpath(link, cwd)
+
+
 def validate_single_file(path) -> list[Finding]:
     """Validate one intake note (parent folder intake/) or proposal (parent folder proposals/).
 
@@ -2161,8 +2346,7 @@ def validate_single_file(path) -> list[Finding]:
     link = _symlink_below(root or folder, [original, norm])
     if link:
         shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
-        return [Finding(shown_link, 1, "symlink",
-                        "file or folder is a symlink; not followed")]
+        return [symlink_finding(shown_link, link == root)]
     if root is not None:
         rel = os.path.relpath(norm, root).replace(os.sep, "/")
         text, problems = _read_text_nofollow(rel, given, root)
@@ -2220,13 +2404,18 @@ def _main(argv) -> int:
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [Finding(args.path, 1, "symlink", "path is a symlink; not followed")]
+            findings = [symlink_finding(args.path, target.is_dir())]
         elif target.is_dir():
-            findings = [
+            link = vault_root_symlink(args.path)
+            findings = [symlink_finding(link, True)] if link else [
                 replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
             ]
         elif target.is_file():
             findings = validate_single_file(target)
+        elif os.path.lexists(target):
+            findings = [Finding(args.path, 1, "file-error",
+                                "not a regular file or folder (a pipe, socket or device);"
+                                " not read")]
         else:
             raise UsageError(f"no such file or directory: {safe_text(args.path)}")
     except UsageError as e:

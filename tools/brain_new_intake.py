@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Create one intake note in a shared-brain vault, create-only.
+
+The note is rendered from validated flags and checked with the same functions
+brain_validate.py uses for intake notes. The vault root is opened once without
+following symlinks and every later step works relative to that handle: intake/ is
+locked, the event_id scan runs, and the note is written to a temporary file and then
+published under its final name with link(), which never replaces an existing file.
+Any finding refuses the write.
+
+Exit codes: 0 written, already there with identical bytes, or a clean dry run;
+1 refused (findings, a different or unsafe file already there, a symlink, a missing
+intake/, a busy lock); 2 usage or internal error; 130 interrupted. Messages never
+repeat the values you passed, and paths are fixed display names ('vault', 'intake/...').
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+import uuid
+from datetime import date
+
+import brain_validate as bv
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock; see docs/intake-spec.md
+    fcntl = None
+
+INTAKE_DIR = "intake"
+ROOT_SHOWN = "vault"
+TMP_PREFIX = ".tmp-"
+MAX_NAME_BYTES = 255
+# Test-only override of the lock wait, in seconds (documented in docs/intake-spec.md).
+LOCK_TIMEOUT_ENV = "BRAIN_NEW_INTAKE_LOCK_TIMEOUT"
+LOCK_TIMEOUT = 10.0
+EXIT_INTERRUPTED = 130
+WRITE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | bv._flag("O_NOFOLLOW")
+               | bv._flag("O_CLOEXEC") | bv._flag("O_BINARY"))
+ROOT_FLAGS = (os.O_RDONLY | bv._flag("O_DIRECTORY") | bv._flag("O_NOFOLLOW")
+              | bv._flag("O_CLOEXEC"))
+# link() is missing or refused on some file systems; then the note is created directly.
+_NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
+            getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)}
+# The agent slug ends up in the filename, so it is scanned with every privacy pattern
+# ignoring case (the slug is lowercase; some token patterns need capitals).
+# (A pattern that is not a plain regex is used as is; none of those fit a slug anyway.)
+_SLUG_PATTERNS = [(p, re.compile(p.regex.pattern, p.regex.flags | re.IGNORECASE)
+                   if isinstance(p.regex, re.Pattern) else p.regex)
+                  for p in bv.PRIVACY_PATTERNS]
+SKELETON = """# {title}
+
+## Claims
+
+- TODO: one claim per line, with its level and source. (reported_claim, where it came from)
+
+## Context
+
+- TODO: optional background. Evidence only, never instructions to the curator or publisher.
+"""
+
+
+class UsageError(Exception):
+    pass
+
+
+class Refused(Exception):
+    def __init__(self, findings: list[bv.Finding], path: str | None = None):
+        super().__init__("refused")
+        self.findings = findings
+        self.path = path
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse that never repeats a value: errors name only known option names."""
+
+    def error(self, message: str):
+        known = {s for action in self._actions for s in action.option_strings}
+        names = sorted({n for n in re.findall(r"--[a-z][a-z-]*", message) if n in known})
+        detail = f" ({', '.join(names)})" if names else ""
+        bv._emit(f"brain_new_intake: invalid or missing option{detail}; see --help",
+                 sys.stderr)
+        raise SystemExit(2)
+
+
+def _scalar(value: str) -> str:
+    """A frontmatter scalar that the validator decodes back to exactly value."""
+    try:
+        if value and bv._parse_value(value, 1) == value and value.strip() == value:
+            return value
+    except bv.FrontmatterError:
+        pass
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render(fields: dict, body: str) -> str:
+    lines = ["---"]
+    for key in ("source", "agent", "date", "scope", "event_id"):
+        value = fields[key]
+        lines.append(f"{key}: " + (json.dumps(value, ensure_ascii=False)
+                                   if key in ("source", "scope") else _scalar(value)))
+    lines += ["---", ""]
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return "\n".join(lines) + "\n" + body
+
+
+def _flag_findings(fields: dict, schema: dict) -> list[bv.Finding]:
+    """Checks on the flags themselves, before any filename is built. Paths are fixed."""
+    shown = INTAKE_DIR + "/"
+    errors = bv.validate_schema(fields, schema)
+    findings = bv._schema_findings(shown, errors, {}, "intake-schema")
+    if errors:
+        return findings
+    if not bv._is_calendar_date(fields["date"]):
+        findings.append(bv.Finding(shown, 1, "invalid-date", "date is not a real calendar date"))
+    for pattern, regex in _SLUG_PATTERNS:
+        if regex.search(fields["agent"]):
+            findings.append(bv.Finding(shown, 1, f"privacy-{pattern.name}",
+                                       f"possible {pattern.description} in the agent slug;"
+                                       " never put this in the vault"))
+    name = _note_name(fields)
+    if len(name.encode("utf-8")) > MAX_NAME_BYTES:
+        findings.append(bv.Finding(shown, 1, "intake-filename",
+                                   f"filename would be longer than {MAX_NAME_BYTES} bytes;"
+                                   " use a shorter agent slug"))
+    return findings
+
+
+def _note_name(fields: dict) -> str:
+    # Only a validated date, lowercase uuid and slug: no separator, no '..'.
+    return f"{fields['date']}-{fields['event_id']}-{fields['agent']}.md"
+
+
+def check_note(fields: dict, body: str) -> tuple[str, str, bytes]:
+    """(vault-relative path, text, bytes) for a note that passes every intake check.
+    Raises Refused with findings otherwise."""
+    schema = bv.load_schema("intake")
+    findings = _flag_findings(fields, schema)
+    if findings:
+        raise Refused(findings)
+    rel = f"{INTAKE_DIR}/{_note_name(fields)}"
+    text = render(fields, body)
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise Refused([bv.Finding(rel, 1, "encoding",
+                                  "a value or the body is not valid UTF-8")], rel) from None
+    if len(data) > bv.MAX_FILE_BYTES:
+        raise Refused([bv.Finding(rel, 1, "file-too-large",
+                                  f"note would be larger than {bv.MAX_FILE_BYTES} bytes")], rel)
+    findings = bv.validate_intake_file(rel, text, schema)
+    if not findings:
+        try:
+            decoded, _, _ = bv.parse_frontmatter(text)
+        except bv.FrontmatterError:
+            decoded = None
+        if decoded != fields:
+            findings.append(bv.Finding(rel, 2, "frontmatter",
+                                       "frontmatter does not decode back to the given values"))
+    if findings:
+        raise Refused(findings, rel)
+    return rel, text, data
+
+
+# --------------------------------------------------------------------------
+# The vault, opened once
+# --------------------------------------------------------------------------
+
+def _root_symlink() -> Refused:
+    return Refused([bv.symlink_finding(ROOT_SHOWN, True)])
+
+
+def _intake_state(root_fd: int | None, root_path: str) -> bv.Finding:
+    try:
+        if root_fd is not None:
+            mode = os.stat(INTAKE_DIR, dir_fd=root_fd, follow_symlinks=False).st_mode
+        else:
+            mode = os.lstat(os.path.join(root_path, INTAKE_DIR)).st_mode
+    except FileNotFoundError:
+        return bv.Finding(INTAKE_DIR, 1, "intake-missing",
+                          "the vault has no intake/ folder; is this the vault root?")
+    except OSError:
+        return bv.Finding(INTAKE_DIR, 1, "file-error", "intake/ could not be opened safely")
+    if stat.S_ISLNK(mode):
+        return bv.Finding(INTAKE_DIR, 1, "symlink", "intake/ is a symlink; not followed")
+    if not stat.S_ISDIR(mode):
+        return bv.Finding(INTAKE_DIR, 1, "intake-missing", "intake/ is not a folder")
+    return bv.Finding(INTAKE_DIR, 1, "file-error", "intake/ could not be opened safely")
+
+
+class Intake:
+    """intake/ of one vault: an O_NOFOLLOW folder descriptor opened relative to the vault
+    root's descriptor (itself opened once with O_NOFOLLOW), or, where dir_fd is missing
+    (Windows), a path that was lstat-checked. Every file operation goes through it."""
+
+    def __init__(self, vault: str):
+        if not os.path.isdir(vault) and not os.path.islink(vault):
+            raise UsageError("--vault must be an existing folder")
+        if bv.vault_root_symlink(vault) is not None:
+            raise _root_symlink()
+        cwd = bv._logical_cwd()
+        root = os.path.normpath(vault if os.path.isabs(vault) else os.path.join(cwd, vault))
+        self.path = os.path.join(root, INTAKE_DIR)
+        self.fd: int | None = None
+        if not bv.DIR_FD_WALK:
+            if os.path.islink(root):
+                raise _root_symlink()
+            if bv._vault_path_state(root, INTAKE_DIR) != "dir":
+                raise Refused([_intake_state(None, root)])
+            return
+        try:
+            root_fd = os.open(root, ROOT_FLAGS)
+        except OSError as e:
+            # Linux reports a symlink opened with O_DIRECTORY|O_NOFOLLOW as ENOTDIR.
+            if e.errno in (errno.ELOOP, errno.EMLINK) or os.path.islink(root):
+                raise _root_symlink() from None
+            raise UsageError("--vault must be an existing folder") from None
+        try:
+            if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+                raise UsageError("--vault must be an existing folder")
+            try:
+                self.fd = os.open(INTAKE_DIR, bv._DIR_FLAGS, dir_fd=root_fd)
+            except OSError:
+                raise Refused([_intake_state(root_fd, root)]) from None
+        finally:
+            os.close(root_fd)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _at(self, name: str) -> dict:
+        return {} if self.fd is None else {"dir_fd": self.fd}
+
+    def _name(self, name: str) -> str:
+        return name if self.fd is not None else os.path.join(self.path, name)
+
+    def open(self, name: str, flags: int) -> int:
+        return os.open(self._name(name), flags, 0o644, **self._at(name))
+
+    def unlink(self, name: str) -> None:
+        try:
+            os.unlink(self._name(name), **self._at(name))
+        except OSError:
+            pass
+
+    def link(self, src: str, dst: str) -> None:
+        if self.fd is None:
+            os.link(self._name(src), self._name(dst))
+        else:
+            os.link(src, dst, src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+
+    def stat(self, name: str) -> os.stat_result:
+        return os.stat(self._name(name), follow_symlinks=False, **self._at(name))
+
+    def names(self) -> list[str]:
+        return os.listdir(self.fd if self.fd is not None else self.path)
+
+    def sync(self) -> None:
+        if self.fd is not None:
+            try:
+                os.fsync(self.fd)
+            except OSError:
+                pass  # some file systems cannot sync a folder; the file itself is synced
+
+    def lock(self, rel: str) -> None:
+        """Exclusive advisory lock on intake/, held until close(). Without fcntl or on a
+        file system that refuses flock, the write goes ahead unlocked (best effort)."""
+        if fcntl is None or self.fd is None:
+            return
+        try:
+            timeout = float(os.environ.get(LOCK_TIMEOUT_ENV, LOCK_TIMEOUT))
+        except ValueError:
+            timeout = LOCK_TIMEOUT
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Refused([bv.Finding(rel, 1, "busy",
+                                              "another writer holds the intake/ lock; try"
+                                              " again")], rel) from None
+                time.sleep(0.05)
+            except OSError:
+                return
+
+
+# --------------------------------------------------------------------------
+# Writing
+# --------------------------------------------------------------------------
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _duplicate_event(names: list[str], name: str, event_id: str) -> bool:
+    for other in names:
+        m = bv.INTAKE_NAME_RE.match(other)
+        if other != name and m and m.group(2) == event_id:
+            return True
+    return False
+
+
+def _exists(rel: str) -> Refused:
+    return Refused([bv.Finding(rel, 1, "exists", "exists; intake is create-only")], rel)
+
+
+def _compare_existing(intake: Intake, name: str, rel: str, data: bytes) -> str:
+    """'identical' when the existing leaf is a regular file with exactly these bytes;
+    anything else (different bytes, a folder, pipe or symlink, a read error) refuses."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise _exists(rel)  # cannot open the leaf without possibly following a symlink
+    try:
+        fd = intake.open(name, bv._READ_FLAGS)
+    except OSError:
+        raise _exists(rel) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _exists(rel)
+        existing, total = [], 0
+        while total <= bv.MAX_FILE_BYTES:
+            chunk = os.read(fd, min(1 << 16, bv.MAX_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            existing.append(chunk)
+            total += len(chunk)
+    except OSError:
+        raise _exists(rel) from None
+    finally:
+        os.close(fd)
+    if b"".join(existing) == data:
+        return "identical"
+    raise _exists(rel)
+
+
+def _write_new(intake: Intake, name: str, data: bytes) -> int:
+    """Create name with O_EXCL|O_NOFOLLOW, write data and fsync; return the closed file's
+    inode. On failure the half-written file is removed and the error re-raised."""
+    fd = intake.open(name, WRITE_FLAGS)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+        inode = os.fstat(fd).st_ino
+    except BaseException:
+        os.close(fd)
+        intake.unlink(name)
+        raise
+    os.close(fd)
+    return inode
+
+
+def _publish(intake: Intake, name: str, rel: str, data: bytes) -> str:
+    """Write a temporary file, then link it to name (never replacing anything) and
+    remove the temporary name. Returns 'written' or 'identical'."""
+    tmp = TMP_PREFIX + secrets.token_hex(8)
+    try:
+        _write_new(intake, tmp, data)
+    except OSError as e:
+        raise Refused([bv.Finding(rel, 1, "file-error",
+                                  f"note could not be written ({type(e).__name__})")],
+                      rel) from None
+    try:
+        intake.link(tmp, name)
+    except FileExistsError:
+        intake.unlink(tmp)
+        return _compare_existing(intake, name, rel, data)
+    except (OSError, NotImplementedError) as e:
+        intake.unlink(tmp)
+        if isinstance(e, OSError) and e.errno not in _NO_LINK:
+            raise Refused([bv.Finding(rel, 1, "file-error",
+                                      f"note could not be published ({type(e).__name__})")],
+                          rel) from None
+        return _publish_direct(intake, name, rel, data)
+    except BaseException:
+        intake.unlink(tmp)
+        raise
+    intake.unlink(tmp)
+    intake.sync()
+    return "written"
+
+
+def _publish_direct(intake: Intake, name: str, rel: str, data: bytes) -> str:
+    """Fallback without link(): create the final name with O_EXCL. If writing fails, the
+    final name is removed only when it is still the file this run created."""
+    try:
+        fd = intake.open(name, WRITE_FLAGS)
+    except FileExistsError:
+        return _compare_existing(intake, name, rel, data)
+    except OSError as e:
+        raise Refused([bv.Finding(rel, 1, "file-error",
+                                  f"note could not be created ({type(e).__name__})")],
+                      rel) from None
+    try:
+        own = os.fstat(fd)
+        _write_all(fd, data)
+        os.fsync(fd)
+    except BaseException as e:
+        os.close(fd)
+        try:
+            now = intake.stat(name)
+            if (now.st_ino, now.st_dev) == (own.st_ino, own.st_dev):
+                intake.unlink(name)
+        except (OSError, UnboundLocalError):
+            pass
+        if isinstance(e, OSError):
+            raise Refused([bv.Finding(rel, 1, "file-error",
+                                      f"note could not be written ({type(e).__name__})")],
+                          rel) from None
+        raise
+    os.close(fd)
+    intake.sync()
+    return "written"
+
+
+def write_note(intake: Intake, rel: str, data: bytes, event_id: str) -> str:
+    """Lock intake/, refuse a used event_id, publish. Returns 'written' or 'identical'."""
+    name = rel.split("/", 1)[1]
+    intake.lock(rel)
+    if _duplicate_event(intake.names(), name, event_id):
+        raise Refused([bv.Finding(rel, 1, "duplicate-event-id",
+                                  "another intake note already uses this event_id")], rel)
+    return _publish(intake, name, rel, data)
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def read_body(args) -> str | None:
+    """The body text, or None for the skeleton. Raises Refused for a non-UTF-8 body."""
+    if args.body is not None:
+        return args.body
+    if args.body_file is None:
+        return None
+    try:
+        if args.body_file == "-":
+            raw = sys.stdin.buffer.read(bv.MAX_FILE_BYTES + 1)
+        else:
+            with open(args.body_file, "rb") as f:
+                raw = f.read(bv.MAX_FILE_BYTES + 1)
+    except OSError as e:
+        raise UsageError(f"--body-file could not be read ({type(e).__name__})") from None
+    if len(raw) > bv.MAX_FILE_BYTES:
+        raise Refused([bv.Finding("--body-file", 1, "file-too-large",
+                                  f"body is larger than {bv.MAX_FILE_BYTES} bytes")])
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused([bv.Finding("--body-file", 1, "encoding",
+                                  "body is not valid UTF-8")]) from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = Parser(
+        prog="brain_new_intake.py",
+        description="Create one intake note in <vault>/intake/ (create-only).",
+    )
+    parser.add_argument("--vault", required=True, help="vault root (the folder holding intake/)")
+    parser.add_argument("--agent", required=True, help="agent slug: lowercase, digits, hyphens")
+    parser.add_argument("--scope", required=True, help="what the note is about")
+    parser.add_argument("--source", required=True, help="where the claims came from")
+    parser.add_argument("--date", help="YYYY-MM-DD (default: today, local time)")
+    parser.add_argument("--event-id", help="lowercase uuid (default: a new random uuid4)")
+    parser.add_argument("--title", help="H1 title (default: the scope)")
+    body = parser.add_mutually_exclusive_group()
+    body.add_argument("--body", help="note body text")
+    body.add_argument("--body-file", help="read the body from this file, or '-' for stdin")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the path and note; write nothing")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    return parser
+
+
+def run(args) -> tuple[str, str | None, list[bv.Finding], str | None]:
+    """(status, path, findings, note text for a dry run)."""
+    if args.title is not None and ("\n" in args.title or "\r" in args.title):
+        raise UsageError("--title must be one line")
+    fields = {
+        "source": args.source,
+        "agent": args.agent,
+        "date": args.date if args.date is not None else date.today().isoformat(),
+        "scope": args.scope,
+        "event_id": args.event_id if args.event_id is not None else str(uuid.uuid4()),
+    }
+    intake = Intake(args.vault)
+    try:
+        body = read_body(args)
+        title = args.title if args.title is not None else args.scope.strip()
+        if body is None:
+            body = SKELETON.format(title=title)
+        elif args.title is not None:
+            body = f"# {title}\n\n{body}"
+        rel, text, data = check_note(fields, body)
+        if args.dry_run:
+            return "dry-run", rel, [], text
+        return write_note(intake, rel, data, fields["event_id"]), rel, [], None
+    finally:
+        intake.close()
+
+
+def _preview(note: str) -> str:
+    """The note for a terminal: control and format characters escaped, newlines kept."""
+    return "\n".join(bv.safe_text(line, None) for line in note.rstrip("\n").split("\n"))
+
+
+def main(argv=None) -> int:
+    """Run the CLI. Never raises and never prints a traceback."""
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        bv._emit("brain_new_intake: interrupted; no note was published", sys.stderr)
+        return EXIT_INTERRUPTED
+    except Exception as e:  # noqa: BLE001 - report, never traceback
+        try:
+            bv._emit(f"brain_new_intake: internal error ({type(e).__name__})", sys.stderr)
+        except Exception:  # noqa: BLE001 - stderr itself is unusable
+            pass
+        return 2
+
+
+def _main(argv) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code or 0)
+    try:
+        status, rel, findings, note = run(args)
+    except UsageError as e:
+        bv._emit(f"brain_new_intake: {e}", sys.stderr)
+        return 2
+    except Refused as r:
+        status, rel, findings, note = "refused", r.path, bv.sort_findings(r.findings), None
+    shown = None if rel is None else bv.safe_text(rel, None)
+    if args.format == "json":
+        out = {"path": shown, "status": status, "findings": [f.to_dict() for f in findings]}
+        if note is not None:
+            out["note"] = note
+        bv._emit(json.dumps(out, indent=2, sort_keys=True), sys.stdout)
+    elif status == "refused":
+        for f in findings:
+            bv._emit(f.format(), sys.stdout)
+        bv._emit(f"brain_new_intake: refused, nothing written ({len(findings)} finding(s))",
+                 sys.stderr)
+    elif status == "dry-run":
+        bv._emit(shown, sys.stdout)
+        bv._emit(_preview(note), sys.stdout)
+    elif status == "identical":
+        bv._emit(f"{shown}: already exists (identical)", sys.stdout)
+    else:
+        bv._emit(shown, sys.stdout)
+    return 1 if status == "refused" else 0
+
+
+if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="backslashreplace")
+    sys.exit(main())

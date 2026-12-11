@@ -97,7 +97,7 @@ class SymlinkTests(unittest.TestCase):
 
     def test_source_event_symlink(self):
         build(self.outside, {INTAKE_NAME: INTAKE})
-        build(self.vault, {"intake/proposals/" + PROPOSAL_NAME: PROPOSAL})
+        build(self.vault, {"intake/proposals/" + PROPOSAL_NAME: PROPOSAL, ".brain-examples": ""})
         os.symlink(self.outside / INTAKE_NAME, self.vault / "intake" / INTAKE_NAME)
         found = {(f.path, f.rule) for f in validate_vault(self.vault)}
         self.assertEqual(found, {("intake/" + INTAKE_NAME, "symlink"),
@@ -192,11 +192,14 @@ class CodeDetectionTests(unittest.TestCase):
                 self.assertEqual([f.rule for f in found], ["no-code-blocks"])
 
     def test_links_in_code_are_skipped(self):
+        # Reversed again in the PR #2 fix round: renderers show a fence inside a list
+        # item as code, so links in it are skipped (in intake and proposals the fence
+        # line itself is an ambiguous-fence finding).
         text = "\n".join([
             "- item",  # 1
             "",
-            "    ```",  # 3 indented fence
-            "    [[gone1]]",
+            "    ```",  # 3 a fence inside the list item
+            "    [[gone1]]",  # 4 code: skipped
             "    ```",
             "",
             "A paragraph.",  # 7

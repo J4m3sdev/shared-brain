@@ -30,8 +30,10 @@ Uses the YAML subset described in [intake-spec.md](intake-spec.md#supported-yaml
 source_events:
   - event_id: 0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f
     intake_path: intake/2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md
-    source_sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    source_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 ```
+
+Quote hash values in the frontmatter. A 64-character hash made only of digits would otherwise parse as an integer and fail the schema; quoting is always safe.
 
 ## Body sections
 
@@ -43,7 +45,9 @@ A Markdown table with exactly these columns, in this order, and at least one row
 | --- | --- | --- | --- | --- | --- | --- |
 | Launch waits on the contact form fix | verified_direct | launch checklist | 2026-01-15 | 2026-01-15 | "blocked on contact form" | apply |
 
-`verification` is `reported_claim`, `verified_direct` or `contradiction`. The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
+The section holds exactly one table. Table rows start with `|` after at most 3 spaces; every other line of the section outside fenced code that contains a `|` (a row indented 4+ spaces, a row after a list or quote marker, a second table, or prose with a pipe) is a `claims-table` error. A table inside a fenced block is code and does not count, so the table is then missing.
+
+`verification` is `reported_claim`, `verified_direct` or `contradiction` (the same list is `$defs.verification_level` in `schemas/proposal.schema.json`; nothing references it, because the table is Markdown, not frontmatter). The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
 
 ### `## Review Holds` (required when `mode: review_hold`)
 
@@ -53,17 +57,22 @@ Must not be empty. Explain what a human needs to approve and why.
 
 Allowed only when every operation is `create_file` or `append_under_heading` and every claim row's `verification` is `verified_direct` (so no `reported_claim` and no `contradiction`). Anything else must use `review_hold`. Rewrites of `Current State.md` are `replace_once`, so they are always held.
 
-### No HTML comments
+### No raw HTML, no ambiguous structure
 
-The body must not contain `<!--` outside a fenced or indented code block. A comment could hide a heading or an operations block from a human reader while tools still see it.
+A fenced code block opens with a line of three or more backticks (no further backtick on that line) or three or more tildes, indented at most 3 spaces, and closes at a line of at least as many of the same character, indented at most 3 spaces with nothing else on it (CommonMark); one recognizer decides this for every check. The validator does not model lists and blockquotes; it rejects the constructs where renderers and its own reading could disagree:
+
+- `html-comment`: `<!--` anywhere outside fenced and indented code and inline code spans.
+- `html-block`: outside fenced and indented code and inline code spans, `<` followed by a letter, `/`, `!` or `?` anywhere on a line, so `- <style>`, `> <div hidden>`, `1. <div>` and a mid-line `</style>` all count. A comment or raw HTML could hide a heading, the claims or an operations block from a human reader while tools still see them. CommonMark autolinks are allowed (`<https://www.example.test/a>`, `<scheme:...>` with a 2 to 32 character scheme and no spaces, `<` or `>`, and the email form, which the privacy scan rejects anyway); put any other angle-bracket text in backticks.
+- `ambiguous-fence`: outside recognized fences, a line that after its indentation and any blockquote (`>`) or list (`-`, `*`, `+`, `1.`, `1)`) markers starts like a fence (three or more backticks with no further backtick on the line, or three or more tildes). This covers fences indented 4+ spaces, for example inside a list item, and fences in blockquotes, which a renderer may show as code while the validator reads them as text.
+- In `## Claims & Provenance`, see `claims-table`; in `## Operations`, see `operations-block` below.
 
 ### `## Operations` (required)
 
-Exactly one fenced block tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected.
+Exactly one fenced block, tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), and no other fenced block or indented code in the section (prose is fine), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected.
 
 | `op` | Fields | Notes |
 | --- | --- | --- |
-| `create_file` | `path`, `expected_sha256: null`, `content` | The file must not exist yet (checked in a full vault). |
+| `create_file` | `path`, `expected_sha256: null`, `content` | The file must not exist yet (checked in a full vault while `pending` or `held`). |
 | `replace_once` | `path`, `expected_sha256`, `old_text`, `new_text` | `old_text` must appear exactly once (not checked by the validator). The target must exist. |
 | `append_under_heading` | `path`, `expected_sha256`, `heading`, `text` | Appends at the end of that heading's section (the heading is not checked by the validator). The target must exist. |
 
@@ -76,7 +85,7 @@ Every `path` must be vault-relative (no leading `/`, no drive letter), with no `
 - a segment that ends with a space or a dot, starts with `.` (no dot-files or dot-folders), or is a Windows reserved name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, any case, with or without an extension);
 - a segment longer than 255 UTF-8 bytes, or more than 1024 bytes in total.
 
-Some targets are reserved and always rejected as `op-denied`, with or without a config and whatever the config says: `intake/` and everything below it, `_meta/`, `.obsidian/`, `AGENTS.md`, `CLAUDE.md`, `START HERE.md`, `README.md` and `Dashboard.md`. Matching ignores case and uses the path after `\` becomes `/` and `..` and `.` segments are collapsed. A config's `deny` list can add to this list, never remove from it.
+Some targets are reserved and always rejected as `op-denied`, with or without a config and whatever the config says: `intake/` and everything below it, `_meta/`, `.obsidian/`, `AGENTS.md`, `CLAUDE.md`, `START HERE.md`, `README.md` and `Dashboard.md`. Agent instruction files are reserved at any depth, even inside a writable folder (`projects/x/AGENTS.md`): any path whose last part is `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `copilot-instructions.md`, `.windsurfrules` and `CONVENTIONS.md`, because a host may later load such a file as instructions. Matching ignores case and uses the path after `\` becomes `/` and `..` and `.` segments are collapsed. A config's `deny` list can add to these, never remove from them.
 
 When the vault has `_meta/publisher-config.json`:
 
@@ -84,11 +93,11 @@ When the vault has `_meta/publisher-config.json`:
 - The path must be a file below a `writable_roots` folder entry (never the folder itself, so `projects` and `projects/` are rejected), or exactly equal to a file entry such as `Current State.md`.
 - Matching ignores case.
 
-A full vault (one with `_meta/`, `_index/`, `templates/` or one of the note folders) must have the config: without it the result is `config-missing` and nothing is writable. In an examples folder, or for a single proposal with no vault root around it, only the reserved targets are checked.
+Every vault root that is not an examples folder (see [Examples](#examples)) is a full vault, whatever folders it holds (`intake/` plus `notes/` counts), and must have the config: without it the result is `config-missing` and nothing is writable. In an examples folder, or for a single proposal with no vault root around it, only the reserved targets are checked.
 
 Proposal operations can never target `intake/`, a reserved path or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).
 
-When the vault root is known, a path that passes through a symlink, resolves outside the vault, or cannot be checked safely on the file system is rejected as well, and so is a path whose existing target is a folder or special file (`op-target-not-file`) or whose parent is a file rather than a folder (`op-path`). In a full vault (not an examples folder) the validator also checks targets: `create_file` must not overwrite an existing file, `replace_once` and `append_under_heading` need an existing target, and that target's bytes must hash to `expected_sha256`.
+When the vault root is known, a path that passes through a symlink, resolves outside the vault, or cannot be checked safely on the file system is rejected as well, and so is a path whose existing target is a folder or special file (`op-target-not-file`) or whose parent is a file rather than a folder (`op-path`). In a full vault (not an examples folder) the validator also checks targets: `create_file` must not overwrite an existing file, `replace_once` and `append_under_heading` need an existing target, and that target's bytes must hash to `expected_sha256`. These live-target checks (`create-exists`, `target-missing`, `expected-hash-mismatch`, `file-error`) run only while `status` is `pending` or `held`; for `applied` and `rejected` they are skipped, because the target is expected to have moved on. Every other check (schema, privacy, operation paths, reserved targets, `auto_apply` eligibility, and `source_events` provenance, since intake notes never change) runs whatever the status.
 
 ## Rule ids
 
@@ -107,23 +116,25 @@ When the vault root is known, a path that passes through a symlink, resolves out
 | `symlink` | An `intake_path` is a symlink (not followed), or (single-file mode) the proposal file or a folder between the vault root and it is a symlink. |
 | `missing-section` | A required section is missing. |
 | `duplicate-section` | A section heading appears twice. |
-| `claims-table` | Claims table missing, wrong columns, bad separator row, no rows, wrong cell count, or bad verification level. |
+| `claims-table` | Claims table missing, wrong columns, bad separator row, no rows, wrong cell count, or bad verification level; or a line with `\|` in the section outside the one table (indented, behind a list or quote marker, or a second table). |
 | `claims-empty-cell` | Error when a `claim`, `source` or `disposition` cell is empty; warning for any other empty cell. |
 | `review-holds` | `## Review Holds` is empty in `review_hold` mode. |
 | `auto-apply-ineligible` | `mode: auto_apply` with a `replace_once` operation or a claim that is not `verified_direct`. |
-| `html-comment` | The body contains `<!--` outside a code block. |
-| `operations-block` | Not exactly one `json` block, or an unclosed fence. |
+| `html-comment` | The body contains `<!--` outside a code block or inline code span. |
+| `html-block` | Outside code and inline code spans, a body line holds `<` and a letter, `/`, `!` or `?` anywhere (autolinks excepted; a line with `<!--` is reported as `html-comment`). |
+| `ambiguous-fence` | A fence-shaped line that is not a recognized fence: indented 4+ spaces, or after a list or blockquote marker. |
+| `operations-block` | Not exactly one `json` block, another fenced block or indented code in the section, or an unclosed fence. |
 | `operations-json` | The block is not valid JSON (reported at the failing line), is too deeply nested to parse, or is not strict JSON: a duplicate member name or `NaN`/`Infinity` (reported at the ```` ```json ```` line). |
 | `operations-schema` | The JSON fails `$defs.operations`. |
 | `op-path` | Breaks any of the path rules above (absolute, `..`, empty or `.` segment, forbidden character, trailing space or dot, dot-file or dot-folder, Windows reserved name, or too long), or (vault root known) has a parent that exists but is not a folder. |
-| `op-denied` | Path is a reserved target or matches the config `deny` list. |
+| `op-denied` | Path is a reserved target, an agent instruction file at any depth, or matches the config `deny` list. |
 | `op-not-writable` | Path is not a file below a writable folder or an exact writable file, or names a writable folder itself. |
 | `op-symlink` | With a known vault root: the path passes through a symlink, resolves outside the vault, or could not be checked safely. |
 | `op-target-not-file` | With a known vault root: the target exists but is a folder or special file. |
-| `create-exists` | Full vault: a `create_file` target already exists. |
-| `target-missing` | Full vault: a `replace_once` or `append_under_heading` target does not exist. |
-| `expected-hash-mismatch` | Full vault: the target's bytes do not hash to `expected_sha256`. No hashes are shown. |
-| `file-error` | Full vault: a target could not be read to check `expected_sha256`. |
+| `create-exists` | Full vault, status `pending` or `held`: a `create_file` target already exists. |
+| `target-missing` | Full vault, status `pending` or `held`: a `replace_once` or `append_under_heading` target does not exist. |
+| `expected-hash-mismatch` | Full vault, status `pending` or `held`: the target's bytes do not hash to `expected_sha256`. No hashes are shown. |
+| `file-error` | Full vault, status `pending` or `held`: a target could not be read to check `expected_sha256`. |
 | `privacy-<name>` | A privacy pattern matched anywhere in the proposal file, or in a decoded frontmatter or operation string (same patterns and scanning as [intake notes](intake-spec.md#privacy-patterns)). |
 
 ## Vault-level rules
@@ -137,11 +148,11 @@ When you run the validator on a whole vault, it also checks the folder itself an
 | `note-category` | `category` does not match the note's folder. |
 | `index-type` | An `_index/*.md` file lacks `type: index`. |
 | `template-frontmatter` | A template lacks frontmatter or a `type` field. Placeholders and links in templates are not checked. |
-| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in inline code, fenced code blocks at any indentation (a fence line is three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word), and indented code blocks. Intake and proposal bodies are not link-checked. |
+| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in inline code, fenced code blocks (indented at most 3 spaces, as described under "No raw HTML, no ambiguous structure"), indented code blocks, and a fence inside a list item or blockquote up to its closing fence or the first unindented line without a list or quote marker. Intake and proposal bodies are not link-checked. |
 | `intake-layout` | Warning: a non-Markdown file under `intake/` (not read), a non-empty `.gitkeep` (privacy-scanned), a dot-folder under `intake/`, or a Markdown file in an unexpected place under `intake/` (also checked as an intake note). See [intake-spec.md](intake-spec.md#rule-ids). |
 | `unreadable` | A folder (or the vault root, shown as the path you passed) could not be listed, or an entry could not be inspected. Nothing below it was checked, so this is an error: the scan is incomplete. |
 | `case-conflict` | Two entries in one folder differ only by case, or the inbox folder is not spelled `intake`. |
-| `config-missing` | A full vault (with `_meta/`, `_index/`, `templates/` or a note folder) has no `_meta/publisher-config.json`. Nothing is writable. |
+| `config-missing` | A vault root that is not an examples folder has no `_meta/publisher-config.json`. Nothing is writable. |
 | `config-json` | `_meta/publisher-config.json` exists but is not a regular file, its path is blocked (`_meta` is a file, for example) or could not be checked, it cannot be read, is not UTF-8, is not valid strict JSON (duplicate member names, `NaN` or `Infinity`, too deeply nested), is not a JSON object, is missing `writable_roots`, or has a `writable_roots` or `deny` that is not a list of non-empty strings. In every one of these cases, and when the config or `_meta/` is a symlink (reported as `symlink`, never read), the config fails closed: nothing is writable, so every operation gets `op-not-writable`. `"writable_roots": []` is valid and also means nothing is writable. |
 | `encoding` | A Markdown file is not valid UTF-8. |
 | `file-too-large` | A Markdown file or the config is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read and nothing else is checked; for the config, it fails closed. |
@@ -150,11 +161,11 @@ When you run the validator on a whole vault, it also checks the folder itself an
 | `file-error` | A file is not a regular file, could not be opened or read, or an unexpected error happened while checking it. The message names only the exception class; the rest of the vault is still checked. |
 | `duplicate-event-id` | Two intake notes share an `event_id`; see [intake-spec.md](intake-spec.md#rule-ids). |
 
-A folder that contains only `intake/` (with `intake/proposals/`) is treated as an examples folder, and only its intake notes and proposals are checked.
+An examples folder is explicit: its root holds a regular (not symlinked) `.brain-examples` marker file and nothing else but a regular `intake/` folder, an optional regular `README.md` and the skipped `.git/`, `.obsidian/` and `.trash/`. Any symlink or any other file or folder at the root (`Current State.md`, `AGENTS.md`, `projects/`, ...) makes it a real vault that gets every check, marker or not. In an examples folder only the intake notes and proposals are checked: no `config-missing`, no writable-root and no live-target checks.
 
 ## Examples
 
-`examples/vault-sample/` uses that layout. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/`, `vault-template/` and `schemas/` so the hashes hold on every OS. The tests also check that each operation's `expected_sha256` matches the current `vault-template/projects/example-acme-website.md`.
+`examples/vault-sample/` uses that layout and carries the `.brain-examples` marker. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/`, `vault-template/` and `schemas/` so the hashes hold on every OS. The tests also check that each operation's `expected_sha256` matches the current `vault-template/projects/example-acme-website.md`.
 
 ## Command line
 
@@ -167,12 +178,12 @@ Output is sorted `path:line: [rule-id] message`, with warnings marked `warning:`
 Exit codes:
 
 - `0`: no errors. Warnings keep the exit code at `0` unless you pass `--strict`, which turns every warning into an error.
-- `1`: at least one error, including an incomplete scan (`unreadable`, `file-error`).
+- `1`: at least one error, including an incomplete scan (`unreadable`, `file-error`). A path that exists but is a pipe, socket or device gives one `file-error` and is not read.
 - `2`: a usage error (no such path, a file that is neither an intake note nor a proposal) or an internal error.
 
 A single file is checked as an intake note if its folder is `intake/` (any case), or as a proposal if its folder is `proposals/` (a `README.md` there is not a proposal). The path is normalized lexically first (`..` and `.` collapse, nothing is resolved), so `intake/proposals/../proposals/x.md` is checked exactly like `intake/proposals/x.md`. The vault root is the folder above `intake/`. Config findings are shown relative to the root as you wrote the path (`_meta/publisher-config.json` when you run from the vault root); an absolute path is shown only if you passed one. Duplicate `event_id`s are only found in vault runs.
 
-Symlinks are never followed. The path you pass is checked before anything else: if it is a symlink (to a file or folder, broken, or looping, including a vault root that is a symlink), the result is a single `symlink` finding and exit 1. For a single file, every folder from the vault root down to the file is checked, in the path as given and as normalized; symlinks above the vault root (such as `/tmp` on macOS) are ignored. A relative path is resolved against `$PWD` when it names the same folder as the working folder, so running from inside a symlinked `intake/` is detected. When `PWD` is not set, a symlinked working folder cannot be detected.
+Symlinks are never followed. The path you pass is checked before anything else: if it is a symlink (to a file or folder, broken, or looping), the result is a single `symlink` finding and exit 1. A symlinked vault root is always reported that way, in every mode, with a message telling you to pass the real folder: `vlink`, `vlink/`, `vlink/./`, `vlink/intake/..`, `.` run from inside `vlink`, and a single file below it. For a folder, the folder and every component below it are checked in the path as given and as normalized; for a single file, every folder from the vault root down to the file is. Symlinks above the vault root (such as `/tmp` on macOS) are ignored. A relative path is resolved against `$PWD` when it names the same folder as the working folder, so running from inside a symlinked vault or `intake/` is detected. When `PWD` is not set, a symlinked working folder cannot be detected.
 
 Files are opened without following symlinks: every folder below the vault root is opened with `O_NOFOLLOW`, and only regular files are read. Where `O_NOFOLLOW` is not available (Windows), each part of the path is checked with `lstat` before the file is opened by name, which leaves a short window in which a swapped symlink could be followed.
 

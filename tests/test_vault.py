@@ -142,7 +142,8 @@ class ExamplesRootTests(unittest.TestCase):
             build(root, {
                 f"intake/{INTAKE_NAME}": intake,
                 f"intake/proposals/{PROPOSAL_NAME}": proposal,
-                "README.md": "[[not-checked-in-examples]]\n"
+                "README.md": "[[not-checked-in-examples]]\n",
+                ".brain-examples": "",
             })
             self.assertTrue(is_examples_root(root))
             self.assertEqual(validate_vault(root), [])

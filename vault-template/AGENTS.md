@@ -15,8 +15,9 @@ Every agent that reads or writes this vault follows these rules.
 2. Never edit or delete notes, indexes, `_meta/`, `Current State.md`, or other intake files. Corrections are new intake notes.
 3. Never write in `intake/proposals/` or `intake/RECEIPTS.md`: proposals are written only by the curator, receipts only by the publisher.
 4. Give every claim a source and a verification level: `reported_claim`, `verified_direct`, or `contradiction`.
-5. After writing intake, wake the curator agent if your host can.
-6. When you write intake, tell the user "(queued in the vault intake)". The change is queued, not yet in the notes.
+5. Prefer the shared-brain repo's `tools/brain_new_intake.py` to write intake: it refuses anything the validator would flag and never overwrites. The full agent instructions are the repo's `skill/brain/SKILL.md`.
+6. After writing intake, wake the curator agent if your host can; otherwise a scheduled or manual curator run picks it up.
+7. When you write intake, tell the user "(queued in the vault intake)". The change is queued, not yet in the notes.
 
 ## Privacy
 

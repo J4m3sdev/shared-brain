@@ -35,6 +35,10 @@ from test_audit_c1 import (
     with_ops,
 )
 
+CONFIG_REL = "_meta/publisher-config.json"
+CONFIG_TEXT = (Path(__file__).resolve().parent.parent / "vault-template" / CONFIG_REL).read_text(
+    encoding="utf-8")
+
 MAC = ":".join(["02", "00", "5e", "10", "20", "30"])
 IPV6 = "fe80" + "::" + "1"
 LOOPBACK6 = "::" + "1"
@@ -69,11 +73,13 @@ class NewPatternTests(unittest.TestCase):
             "home-path",
             ["/" + "home/coder/notes.md", "/" + "Users/chatbot/Desktop",
              "C:" + "\\Users\\" + "coder\\x", "c:" + "/users/" + "scheduler",
-             "cd /" + "home/alexander", "/" + "Users/Sam2/x"],
+             "cd /" + "home/alexander/notes", "/" + "Users/Sam2/x"],
             ["/" + "home/user/x", "/" + "Users/you/x", "/" + "home/username",
              "C:" + "\\Users\\" + "me\\x", "/" + "Users/Alex/x", "/" + "home/sam",
              "/" + "home/name/x", "/" + "Users/example/x", "/" + "home/<name>/x",
-             "/var" + "/home/coder", "~/notes", "/" + "home/", "/" + "Users/me_/x"],
+             "/var" + "/home/coder", "~/notes", "/" + "home/", "/" + "Users/me_/x",
+             # Reversed in slice 2: /home/<name> needs a further path segment.
+             "cd /" + "home/alexander"],
         )
 
     def test_tailscale_key(self):
@@ -196,7 +202,8 @@ class SizeLimitTests(unittest.TestCase):
         text = at_limit_intake()
         with self.subTest(mode="function"):
             self.assertEqual(validate_intake_file(INTAKE_NAME, text, SCHEMAS["intake"]), [])
-        with self.subTest(mode="vault"), self.temp_vault({"intake/" + INTAKE_NAME: text}) as root:
+        with self.subTest(mode="vault"), \
+                self.temp_vault({"intake/" + INTAKE_NAME: text, CONFIG_REL: CONFIG_TEXT}) as root:
             self.assertEqual(validate_vault(root), [])
 
     def test_oversize_files(self):
@@ -224,6 +231,8 @@ class SizeLimitTests(unittest.TestCase):
             return data
 
         with self.temp_vault({"intake/" + INTAKE_NAME: "x" * (3 * MAX_FILE_BYTES)}) as root:
+            os.mkdir(os.path.join(root, "intake", "proposals"))  # an examples folder
+            Path(root, ".brain-examples").write_text("", encoding="utf-8")
             bv.os.read = counting_read
             try:
                 rules = [f.rule for f in validate_vault(root)]

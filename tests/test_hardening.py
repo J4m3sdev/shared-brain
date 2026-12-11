@@ -146,7 +146,7 @@ class RobustnessTests(unittest.TestCase):
         other = INTAKE_NAME.replace("0f8c1e2a", "1f8c1e2a")
         with tempfile.TemporaryDirectory() as root:
             build(root, {"intake/" + INTAKE_NAME: INTAKE, "intake/" + other: bad,
-                         "intake/proposals/.gitkeep": ""})
+                         "intake/proposals/.gitkeep": "", ".brain-examples": ""})
             found = validate_vault(root)
             self.assertEqual({(f.path, f.rule) for f in found},
                              {("intake/" + other, "frontmatter")})
@@ -164,7 +164,7 @@ class RobustnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             build(root, {"intake/" + INTAKE_NAME: INTAKE,
                          "intake/" + other: INTAKE.replace("0f8c1e2a", "1f8c1e2a"),
-                         "intake/proposals/.gitkeep": ""})
+                         "intake/proposals/.gitkeep": "", ".brain-examples": ""})
             with mock.patch.object(bv, "validate_intake_file", side_effect=flaky):
                 found = validate_vault(root)
                 code, out = run_cli(root)
@@ -267,8 +267,10 @@ class ClaimsTableTests(unittest.TestCase):
         text = PROPOSAL.replace(heading, fenced)
         self.assertEqual(proposal_rules(text), set())
         table_end = PROPOSAL.index("\n\n## Operations")
+        # Reversed in the PR #2 fix round: a second table could spoof the claims, so a
+        # '|' line after the table is a claims-table error.
         stray = PROPOSAL[:table_end] + "\n\n| stray | pipe | line |" + PROPOSAL[table_end:]
-        self.assertEqual(proposal_rules(stray), set())
+        self.assertEqual(proposal_rules(stray), {"claims-table"})
 
     def test_empty_cell_warning(self):
         text = PROPOSAL.replace('| "blocked on contact form" |', "|  |")
