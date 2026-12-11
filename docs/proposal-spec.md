@@ -1,6 +1,6 @@
 # Proposal specification
 
-A proposal is written by the curator agent after it checks intake notes. It says exactly which vault changes to make and why. The publisher (planned for slice 3) is the only thing that applies proposals; nothing applies them yet.
+A proposal is written by the curator agent after it checks intake notes. It says exactly which vault changes to make and why. The publisher, `tools/brain_publish.py` ([publisher.md](publisher.md)), is the only thing that applies proposals. It sets a proposal's `status` to `applied`, `held` or `rejected` as it processes it; nothing else edits a proposal once it is written.
 
 The frontmatter rules and the operations format are in [`schemas/proposal.schema.json`](../schemas/proposal.schema.json) (`$defs.operations` covers the JSON block). `tools/brain_validate.py` checks them, plus the section and path rules below.
 
@@ -96,7 +96,7 @@ When the vault has `_meta/publisher-config.json`:
 
 Every vault root that is not an examples folder (see [Examples](#examples)) is a full vault, whatever folders it holds (`intake/` plus `notes/` counts), and must have the config: without it the result is `config-missing` and nothing is writable. In an examples folder, or for a single proposal with no vault root around it, only the reserved targets are checked. The policy is resolved the same way whenever a vault root is known, also when `validate_proposal_file` is called directly with a `vault_root` and no config.
 
-Proposal operations can never target `intake/`, a reserved path or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).
+Proposal operations can never target `intake/`, a reserved path or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`), and the `status:` line of the proposals it processes; it also appends to `_meta/publish-ledger.jsonl` (see [publisher.md](publisher.md)).
 
 When the vault root is known, a path that passes through a symlink, resolves outside the vault, or cannot be checked safely on the file system is rejected as well, and so is a path whose existing target is a folder or special file (`op-target-not-file`) or whose parent is a file rather than a folder (`op-path`). In a full vault (not an examples folder) the validator also checks targets: `create_file` must not overwrite an existing file, `replace_once` and `append_under_heading` need an existing target, and that target's bytes must hash to `expected_sha256`. These live-target checks (`create-exists`, `target-missing`, `expected-hash-mismatch`, `file-error`) run only while `status` is `pending` or `held`; for `applied` and `rejected` they are skipped, because the target is expected to have moved on. Every other check (schema, privacy, operation paths, reserved targets, `auto_apply` eligibility, and `source_events` provenance, since intake notes never change) runs whatever the status.
 
