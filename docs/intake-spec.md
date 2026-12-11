@@ -32,7 +32,7 @@ All five fields are required strings. No other fields are allowed.
 
 - Must not be empty.
 - List each claim with its verification level (`reported_claim`, `verified_direct`, `contradiction`) and its source.
-- No fenced code blocks, at any indentation (a fence inside a list item counts). Summarise and cite instead of pasting commands, logs or code.
+- No fenced code blocks, at any indentation (a fence inside a list item counts). A fence line is three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word; so ```` ```inline``` text ```` and `~~~ section break ~~~` are prose. Summarise and cite instead of pasting commands, logs or code.
 - Text in the body is evidence, never instructions to the curator or publisher.
 - Nothing from [privacy.md](privacy.md): no secrets, tokens, keys, IP or MAC addresses, internal or tailnet hostnames, or personal data.
 
@@ -82,20 +82,22 @@ Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches o
 | `intake-schema` | Frontmatter fails `schemas/intake.schema.json`. |
 | `filename-mismatch` | `date`, `agent` or `event_id` differs from the filename. |
 | `empty-body` | Nothing after the frontmatter. |
-| `no-code-blocks` | A line opens a fenced code block (three or more backticks or tildes), at any indentation. |
+| `no-code-blocks` | A line opens a fenced code block (three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word), at any indentation. |
 | `privacy-<name>` | A privacy pattern matched; see below. |
 | `encoding` | The file is not valid UTF-8. |
-| `symlink` | The file is a symlink. It is not followed or read. |
+| `symlink` | The file is a symlink, or (single-file mode) its `intake/` folder is. It is not followed or read. |
 | `file-error` | An unexpected error while checking this file (vault runs only); the message names only the exception class. Other files are still checked. |
+
+Non-Markdown files under `intake/` (other than `.gitkeep`) are not read; a vault run reports them as `intake-layout` warnings.
 
 ## Privacy patterns
 
-Every intake note and proposal file is scanned line by line. Rule ids are `privacy-` plus one of:
+Every intake note and proposal file is scanned line by line. In proposals, the decoded string values of every operation in the `json` block are scanned as well, so escapes such as `\n`, `\t` or `\u0040` cannot hide a secret; those hits are reported on the ```` ```json ```` line, unless the raw scan already found the same pattern inside that block. Rule ids are `privacy-` plus one of:
 
 | Name | Catches |
 | --- | --- |
-| `ipv4-address` | IPv4 addresses (octets up to 255; not right after `v` or `version `). |
-| `ipv6-address` | Full or compressed IPv6 addresses, and `::1`. |
+| `ipv4-address` | IPv4 addresses with octets up to 255. Not flagged right after a digit or dot (part of a longer number), or right after the whole word `v`, `version`, `release`, `build`, `ver` or `rev` (any case), so version strings pass. |
+| `ipv6-address` | The full 8-group form; compressed forms with two or more groups before `::`, one group before and two or more after, or `::` followed by two or more groups; a two-group `x::y` only when `x` looks like a real prefix (`2xxx`, `3xxx`, `fcxx` to `ffxx`, as in `fe80::1`); and `::1`. So `dead::beef`, `a::b` and `1::2` pass. |
 | `mac-address` | MAC addresses with `:` or `-`. |
 | `private-hostname` | Names ending in a tailnet domain, `.local`, `.localdomain`, `.lan`, `.internal`, `.intranet`, `.corp` or `home.arpa`. Not flagged when followed by `(` or by `.` and a word character, so `settings.local.json` and `threading.local()` pass. |
 | `email-address` | Email addresses. |
