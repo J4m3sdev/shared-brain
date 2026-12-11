@@ -53,7 +53,7 @@ vault-template/      the starter vault you copy
   projects/ people/ meetings/ decisions/ research/
   playbooks/ daily-notes/ content-ideas/
 schemas/             JSON Schemas for intake and proposal frontmatter
-tools/               stdlib-only Python tools (validator)
+tools/               stdlib-only Python tools (validator, intake note generator)
 examples/
   vault-sample/       synthetic intake notes and proposals (auto_apply and review_hold)
 tests/               unittest suite and fixtures
@@ -71,7 +71,7 @@ Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable
 
 ## Status
 
-Slice 1 is in progress: the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slices 2 to 4 are planned and **not built yet**: the agent skill, the curator, the publisher, a standalone repo-wide privacy lint, and the sync guides.
+Slice 1 is in progress: the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned in slice 1), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 has started: `tools/brain_new_intake.py` creates one valid intake note, create-only (see [docs/intake-spec.md](docs/intake-spec.md#creating-a-note-with-brain_new_intakepy)). Still planned and **not built yet**: the agent skill, the curator, the publisher, a standalone repo-wide privacy lint, and the sync guides.
 
 ## What this is not
 

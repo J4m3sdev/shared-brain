@@ -1026,7 +1026,24 @@ _READ_FLAGS = os.O_RDONLY | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC") | _flag("O_
 _DIR_FLAGS = os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_NOFOLLOW") | _flag("O_CLOEXEC")
 # Where O_NOFOLLOW or dir_fd is missing (Windows), each component is lstat-checked
 # first and the file is opened by name; that leaves a small race the open cannot close.
-_DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+DIR_FD_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def open_dir_nofollow(root, parts: list[str]) -> int:
+    """Open root, then each folder name in parts below it with O_NOFOLLOW through
+    directory file descriptors, and return the last folder's descriptor. A symlink on
+    the way raises OSError (ELOOP, or ENOTDIR on some systems). Needs DIR_FD_WALK; the
+    caller checks root itself for being a symlink."""
+    dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+    try:
+        for part in parts:
+            next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
 
 
 def _open_nofollow(path, root=None) -> int:
@@ -1043,14 +1060,10 @@ def _open_nofollow(path, root=None) -> int:
         if not stat.S_ISREG(os.lstat(full).st_mode):
             raise _NotRegular
         fd = os.open(full, _READ_FLAGS)
-    elif root is not None and _DIR_FD_WALK:
+    elif root is not None and DIR_FD_WALK:
         parts = path.split("/")
-        dir_fd = os.open(root, os.O_RDONLY | _flag("O_DIRECTORY") | _flag("O_CLOEXEC"))
+        dir_fd = open_dir_nofollow(root, parts[:-1])
         try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = next_fd
             fd = os.open(parts[-1], _READ_FLAGS, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
@@ -2175,14 +2188,14 @@ def _symlink_below(start: str, paths: list[str]) -> str | None:
     return None
 
 
-def _symlink_finding(shown: str, is_root: bool) -> Finding:
+def symlink_finding(shown: str, is_root: bool) -> Finding:
     if is_root:
         return Finding(shown, 1, "symlink",
                        "the vault folder is a symlink; not followed. Pass the real folder")
     return Finding(shown, 1, "symlink", "file or folder is a symlink; not followed")
 
 
-def _vault_root_symlink(given: str) -> str | None:
+def vault_root_symlink(given: str) -> str | None:
     """The shown path of a symlink at or below a folder argument, checked on the path
     as given and lexically normalized, from the logical working folder ($PWD).
     Folders above the vault root (such as /tmp on macOS) are not looked at."""
@@ -2222,7 +2235,7 @@ def validate_single_file(path) -> list[Finding]:
     link = _symlink_below(root or folder, [original, norm])
     if link:
         shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
-        return [_symlink_finding(shown_link, link == root)]
+        return [symlink_finding(shown_link, link == root)]
     if root is not None:
         rel = os.path.relpath(norm, root).replace(os.sep, "/")
         text, problems = _read_text_nofollow(rel, given, root)
@@ -2280,10 +2293,10 @@ def _main(argv) -> int:
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [_symlink_finding(args.path, target.is_dir())]
+            findings = [symlink_finding(args.path, target.is_dir())]
         elif target.is_dir():
-            link = _vault_root_symlink(args.path)
-            findings = [_symlink_finding(link, True)] if link else [
+            link = vault_root_symlink(args.path)
+            findings = [symlink_finding(link, True)] if link else [
                 replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
             ]
         elif target.is_file():

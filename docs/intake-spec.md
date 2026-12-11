@@ -56,6 +56,25 @@ event_id: 0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f
 
 More complete examples, with proposals built from them, are in `examples/vault-sample/intake/`.
 
+## Creating a note with brain_new_intake.py
+
+`tools/brain_new_intake.py` writes one valid intake note, create-only:
+
+```sh
+python3 tools/brain_new_intake.py --vault PATH --agent coder \
+    --scope projects/example-acme-website --source "Launch checklist" \
+    --body-file notes.md          # or --body TEXT, or --body-file - for stdin
+```
+
+- `--date` defaults to today (local time) and `--event-id` to a new random uuid4; `--title` adds an H1 above the body. Without a body option it writes a skeleton with `## Claims` and `## Context` sections and `TODO` lines, which is valid but meant to be filled in.
+- `source` and `scope` are written double-quoted with JSON escapes, so the validator decodes exactly the values you passed. The filename is built only from the validated date, uuid and agent slug, so it can never hold a path separator or `..`.
+- The note is checked with the validator's own intake checks (schema, filename, real date, size and line limits, code blocks, raw HTML, privacy including decoded values) and an `event_id` already used by a file in `intake/` is refused. Warnings refuse too. Any finding means nothing is written and exit `1`; only rule ids, line numbers and fixed messages are printed, never the values.
+- The vault root and `intake/` follow the validator's symlink policy: a symlinked vault root (also as `vlink/intake/..` or via `$PWD`) or a symlinked `intake/` is refused. The file is created with `O_CREAT|O_EXCL|O_NOFOLLOW` inside `intake/` opened without following symlinks, then synced. On systems without `O_NOFOLLOW` or `dir_fd` (Windows) `intake/` is `lstat`-checked and the file is created by name, which leaves a short race.
+- Retrying is safe: if the file already exists with identical bytes the result is `already exists (identical)` and exit `0`; if it exists with different bytes the result is `exists; intake is create-only` and exit `1`, and the file is never touched.
+- `--dry-run` checks the note and the vault layout, prints the vault-relative path and the full note, and writes nothing (exit `0`, or `1` if it would be refused). It does not check whether the file already exists.
+- Exit codes: `0` written, identical or a clean dry run; `1` refused (findings, a different file already there, a symlink, or a vault without `intake/`); `2` usage or internal error (bad flags, `--vault` is not an existing folder, an unreadable `--body-file`). A `--body-file` that is not UTF-8 is a refusal (`encoding`, exit `1`).
+- Text output prints the vault-relative path written; `--format json` prints `{"path", "status", "findings"}` with `status` one of `written`, `identical`, `dry-run` (which adds `note`) or `refused`.
+
 ## Supported YAML frontmatter subset
 
 The validator does not use a full YAML library. It accepts this subset and rejects anything else with a line-numbered `frontmatter` error, rather than guessing:
