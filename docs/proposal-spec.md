@@ -121,6 +121,8 @@ When you run the validator on a whole vault, it also checks the notes outside `i
 | `intake-layout` | Warning: a non-Markdown file anywhere under `intake/` (except `.gitkeep`; it is not read), or a Markdown file in an unexpected place under `intake/`. |
 | `config-json` | `_meta/publisher-config.json` exists but is not a regular file, cannot be read, is not UTF-8, is not valid JSON (or too deeply nested), is not a JSON object, is missing `writable_roots`, or has a `writable_roots` or `deny` that is not a list of non-empty strings. In every one of these cases, and when the config or `_meta/` is a symlink (reported as `symlink`, never read), the config fails closed: nothing is writable, so every operation gets `op-not-writable`. Only a vault with no config file at all skips the deny and writable checks. `"writable_roots": []` is valid and also means nothing is writable. |
 | `encoding` | A Markdown file is not valid UTF-8. |
+| `file-too-large` | A Markdown file or the config is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read and nothing else is checked; for the config, it fails closed. |
+| `line-too-long` | A line in a Markdown file or the config is longer than 20000 characters. The line is skipped by the privacy scan and the link check, and the error fails the run; for the config, it fails closed. |
 | `symlink` | A file or folder in the vault is a symlink (including `_meta/` or the config). It is reported once, not followed or read; broken links and loops are harmless. |
 | `file-error` | An unexpected error while checking one file. The message names only the exception class; the rest of the vault is still checked. |
 

@@ -85,6 +85,8 @@ Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches o
 | `no-code-blocks` | A line opens a fenced code block (three or more backticks with no further backtick on that line, or three or more tildes followed by at most one word), at any indentation. |
 | `privacy-<name>` | A privacy pattern matched; see below. |
 | `encoding` | The file is not valid UTF-8. |
+| `file-too-large` | The file is larger than 1 MiB (1048576 bytes). At most 1 MiB plus one byte is read, and nothing else is checked. |
+| `line-too-long` | A line is longer than 20000 characters. That line is skipped by the privacy scan, but the error fails the run. |
 | `symlink` | The file is a symlink, or (single-file mode) its `intake/` folder is. It is not followed or read. |
 | `file-error` | An unexpected error while checking this file (vault runs only); the message names only the exception class. Other files are still checked. |
 
@@ -92,16 +94,19 @@ Non-Markdown files under `intake/` (other than `.gitkeep`) are not read; a vault
 
 ## Privacy patterns
 
-Every intake note and proposal file is scanned line by line. In proposals, the decoded string values of every operation in the `json` block are scanned as well, so escapes such as `\n`, `\t` or `\u0040` cannot hide a secret; those hits are reported on the ```` ```json ```` line, unless the raw scan already found the same pattern inside that block. Rule ids are `privacy-` plus one of:
+Every intake note and proposal file is scanned line by line, and each line a second time with underscores at word edges blanked, so `_x_` or `__x__` emphasis cannot hide a match (inner underscores, as in `DB_PASSWORD`, stay). Lines longer than 20000 characters are not scanned; they are reported as `line-too-long`. Decoded values are scanned as well, so escapes such as `\n`, `\t` or `\u0040` cannot hide a secret: every frontmatter string (including list items and mapping values) in intake notes and proposals, reported on the key's line, and in proposals every operation string in the `json` block, reported on the ```` ```json ```` line. A decoded hit is not reported again when the raw scan already found the same pattern on the key's lines or inside the block. Rule ids are `privacy-` plus one of:
 
 | Name | Catches |
 | --- | --- |
 | `ipv4-address` | IPv4 addresses with octets up to 255. Not flagged right after a digit or dot (part of a longer number), or right after a version word (any case): `v` directly attached or followed by one space, or `version`, `release`, `build`, `ver` or `rev` followed by one space, so version strings pass. The version-word exemption never applies to a number in a private, loopback, link-local, CGNAT or unspecified range (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, 0/8): those are always flagged. |
-| `ipv6-address` | The full 8-group form; compressed forms with two or more groups before `::`, one group before and two or more after, or `::` followed by two or more groups; a two-group `x::y` only when `x` looks like a real prefix (`2xxx`, `3xxx`, `fcxx` to `ffxx`, as in `fe80::1`); and `::1`. So `dead::beef`, `a::b` and `1::2` pass. |
-| `mac-address` | MAC addresses with `:` or `-`. |
+| `ipv6-address` | The full 8-group form; compressed forms with two or more groups before `::`, one group before and two or more after, or `::` followed by two or more groups; a two-group `x::y` only when `x` looks like a real prefix (`2xxx`, `3xxx`, `fcxx` to `ffxx`, as in `fe80::1`); and `::1`. So `dead::beef`, `a::b` and `1::2` pass. Also flagged directly after a `label:` or `label=` (see `mac-address`), as in `addr:fe80::1`. |
+| `mac-address` | MAC addresses with `:` or `-`, also directly after a `label:` or `label=` whose last four characters include a letter `g` to `z` or an underscore (`mac:`, `hw_addr=`), so a longer run of hex groups is not split into a match. |
 | `private-hostname` | Names ending in a tailnet domain, `.local`, `.localdomain`, `.lan`, `.internal`, `.intranet`, `.corp` or `home.arpa`. Not flagged when followed by `(` or by `.` and a word character, so `settings.local.json` and `threading.local()` pass. |
 | `email-address` | Email addresses. |
-| `url-credentials` | `scheme://user:password@host`. |
+| `url-credentials` | `scheme://user:password@host`, also with an empty user (`scheme://:password@host`). The scheme may be up to 32 characters, the user and the password up to 256 each. |
+| `home-path` | A home folder path that names an account: `/Users/<name>`, `/home/<name>`, or `C:\Users\<name>` (either slash, any drive letter). Not flagged for the placeholders `user`, `you`, `name`, `example`, `username`, `me`, `alex` and `sam` (any case), or after a letter or digit (`/var/home/...`). |
+| `tailscale-key` | A Tailscale key: `tskey-` followed by 10 or more key characters. |
+| `basic-auth` | HTTP Basic credentials: `Authorization`, then up to 8 spaces, quotes, `:` or `=`, then `Basic` and a base64 value of 8+ characters that contains a digit, `+`, `/`, `=` or a capital after its first character (so `Authorization: Basic authentication` is prose). |
 | `private-key`, `pgp-private-key` | PEM and PGP private key blocks. |
 | `github-token`, `api-key`, `stripe-style-key`, `google-api-key`, `jwt`, `aws-access-key`, `slack-token`, `bearer-token` | Common token formats (`sk-` style keys, `sk_live_`/`sk_test_` style keys, JSON Web Tokens, and so on). |
 | `secret-assignment` | A key named like `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_key`, `auth_token`, `access_token` or `token` (also inside names like `DB_PASSWORD`), followed by `= value` (6+ characters), `: "quoted value"` (6+ characters), or `: value` of 8+ characters with both a digit and a letter. Placeholders such as `<redacted>`, `***`, `redacted`, `none`, `null` and `changeme` are ignored, so prose like `Password: stored in the password manager` passes. |

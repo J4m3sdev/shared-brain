@@ -70,7 +70,7 @@ class ConfigFailsClosedTests(TempDirCase):
             "broken JSON": ("{\n  \"deny\": [,]\n}\n", 2),
             "not an object": ("[]", 1),
             "not UTF-8": (b"\xff\xfe{}", 1),
-            "too deep": ("[" * 100000 + "]" * 100000, 1),
+            "too deep": ("[\n" * 100000 + "]\n" * 100000, 1),
         }
         for label, (data, line) in cases.items():
             with self.subTest(label=label):

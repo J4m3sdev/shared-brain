@@ -138,7 +138,7 @@ class RobustnessTests(unittest.TestCase):
 
     def test_deeply_nested_config(self):
         with tempfile.TemporaryDirectory() as root:
-            build(root, {"_meta/publisher-config.json": "[" * 100000 + "]" * 100000})
+            build(root, {"_meta/publisher-config.json": "[\n" * 100000 + "]\n" * 100000})
             self.assertEqual([f.rule for f in validate_vault(root)], ["config-json"])
 
     def test_bad_file_does_not_abort_vault(self):

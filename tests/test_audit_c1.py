@@ -1,5 +1,6 @@
 """Tests for audit round 3: decoded JSON privacy, long and unsafe paths, fences, IPs."""
 
+import base64
 import contextlib
 import io
 import json
@@ -47,7 +48,21 @@ SAMPLES = {
     "slack-token": "xo" + "xb-" + "1234567890-abc",
     "bearer-token": "Bearer " + "x" * 30,
     "secret-assignment": "pass" + "word=" + "Xy7pQ2rT9",
+    "home-path": "/" + "home/" + "coder" + "/notes.md",
+    "tailscale-key": "ts" + "key-" + "auth-" + "k1a2b3c4d5e6",
+    "basic-auth": "Authorization: Basic " + base64.b64encode(b"alex:" + b"Pa55word").decode(),
 }
+
+
+def escape_one(sample):
+    """sample as JSON string content with one character written as a \\uXXXX escape,
+    chosen so that the raw text no longer matches any privacy pattern."""
+    for i, c in enumerate(sample):
+        escaped = (json.dumps(sample[:i])[1:-1] + "\\u%04x" % ord(c)
+                   + json.dumps(sample[i + 1:])[1:-1])
+        if not scan_privacy(escaped):
+            return escaped
+    raise AssertionError("no single escape hides the sample from the raw scan")
 
 
 def ops_json(field, json_value):
@@ -91,14 +106,25 @@ def run_cli(*argv):
 
 
 class DecodedJsonPrivacyTests(unittest.TestCase):
-    def test_every_pattern_after_escapes_in_every_field(self):
+    def test_samples_cover_every_pattern(self):
+        self.assertEqual(set(SAMPLES), {p.name for p in bv.PRIVACY_PATTERNS})
         for name, sample in SAMPLES.items():
-            escaped = json.dumps(sample)[1:-1]
+            with self.subTest(name=name):
+                self.assertIn((1, name), scan_privacy(sample))
+
+    def test_every_pattern_after_escapes_in_every_field(self):
+        """Each sample carries a \\uXXXX escape that the raw scan cannot see through, so
+        only the decoded pass can report it, at the ```json fence line."""
+        for name, sample in SAMPLES.items():
+            escaped = escape_one(sample)
             for escape in ("\\n", "\\t"):
                 for field in ("content", "new_text", "text"):
                     with self.subTest(name=name, escape=escape, field=field):
                         text = with_ops(ops_json(field, "note" + escape + escaped))
-                        self.assertIn("privacy-" + name, rules(text))
+                        line = next(ln for ln in text.split("\n") if escaped in ln)
+                        self.assertEqual(scan_privacy(line), [])
+                        self.assertIn(("privacy-" + name, JSON_LINE),
+                                      {(f.rule, f.line) for f in findings(text)})
 
     def test_unicode_escaped_email(self):
         email = "alex" + "\\u0040" + "example" + ".test"

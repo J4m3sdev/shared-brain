@@ -53,6 +53,9 @@ class Finding:
 
 _UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
+MAX_FILE_BYTES = 1024 * 1024  # 1 MiB: larger files are reported and never read in full
+MAX_LINE_CHARS = 20000  # longer lines are reported and skipped by every regex pass
+
 
 def safe_text(text: str, limit: int | None = 200) -> str:
     """Render text (a file name, usually) safely for a terminal or a JSON reader:
@@ -490,6 +493,15 @@ _IPV6_FORMS = "|".join([
     r"::" + _HEX4 + r"(?::" + _HEX4 + r"){1,6}",  # ::-prefixed with 2+ groups
     r"::1",
 ])
+# Right after a `label:` or `label=` whose last four characters include a letter that
+# is not a hex digit (mac:, hw_addr=, addr:), so an address glued to its label is still
+# found while a run of hex groups (ab:cd:ef:...) is not split into a false match.
+_AFTER_LABEL = "(?:" + "|".join(
+    r"(?<=[G-Zg-z_]" + r"[A-Za-z0-9_]" * k + r"[:=])" for k in range(4)
+) + ")"
+# Home folders whose second segment is a placeholder rather than a real account name.
+_HOME_PLACEHOLDER = r"(?i:user|you|name|example|username|me|alex|sam)(?![A-Za-z0-9])"
+_B64 = r"[A-Za-z0-9+/]"
 _TAILNET = "ts" + _DOT + "net"
 _PRIVATE_SUFFIX = (
     r"(?:" + _TAILNET + r"|localdomain|local|lan|internal|intranet|corp|home" + _DOT + r"arpa)"
@@ -522,11 +534,11 @@ _B64URL = r"[A-Za-z0-9_-]"
 class _UrlCredentials:
     """Finds scheme://user:password@ in linear time: locate each "://" first, then
     check for a scheme of at most 32 chars before it and a user:password of at most
-    256 chars each after it."""
+    256 chars each after it. The user may be empty (scheme://:password@host)."""
 
     pattern = "scheme://user:password@"
     _scheme = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}\Z")
-    _userinfo = re.compile(r"[^\s/:" + _AT + r"]{1,256}:[^\s/" + _AT + r"]{1,256}" + _AT)
+    _userinfo = re.compile(r"[^\s/:" + _AT + r"]{0,256}:[^\s/" + _AT + r"]{1,256}" + _AT)
 
     def search(self, line: str) -> bool:
         i = line.find("://")
@@ -549,7 +561,7 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv6-address",
         re.compile(
-            r"(?<![0-9a-z:])(?:" + _IPV6_FORMS + r")(?![0-9a-z:])",
+            r"(?:(?<![0-9a-z:])|" + _AFTER_LABEL + r")(?:" + _IPV6_FORMS + r")(?![0-9a-z:])",
             re.IGNORECASE,
         ),
         "IPv6 address literal (full, compressed with 2+ groups, or the ::1 loopback)",
@@ -557,7 +569,8 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "mac-address",
         re.compile(
-            r"(?<![0-9a-z:-])[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z:-])",
+            r"(?:(?<![0-9a-z:-])|" + _AFTER_LABEL + r")"
+            + r"[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z:-])",
             re.IGNORECASE,
         ),
         "MAC address",
@@ -642,6 +655,29 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
         "bearer token",
     ),
     PrivacyPattern(
+        "home-path",
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:/(?i:users|home)/|[A-Za-z]:[\\/](?i:users)[\\/])"
+            + r"(?!" + _HOME_PLACEHOLDER + r")[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        ),
+        "home folder path that names a user account",
+    ),
+    PrivacyPattern(
+        "tailscale-key",
+        re.compile(r"(?<![A-Za-z0-9])" + "ts" + "key-" + r"[A-Za-z0-9_-]{10}"),
+        "Tailscale auth or API key",
+    ),
+    PrivacyPattern(
+        "basic-auth",
+        # The credentials need a digit, +, /, = or an inner capital, as base64 has,
+        # so "Authorization: Basic authentication" is prose.
+        re.compile(
+            r"(?<![A-Za-z0-9])(?i:authorization)[\s\"':=]{1,8}(?i:basic)\s{1,8}"
+            + _B64 + r"(?=" + _B64 + r"{0,254}[0-9+/=A-Z])" + _B64 + r"{7}"
+        ),
+        "HTTP Basic credentials after Authorization",
+    ),
+    PrivacyPattern(
         "secret-assignment",
         # Matches DB_PASSWORD=..., api_key: a1b2c3d4e5, and JSON "password": "...".
         re.compile(
@@ -665,6 +701,8 @@ def scan_privacy(text: str) -> list[tuple[int, str]]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     hits = set()
     for ln, line in enumerate(text.split("\n"), 1):
+        if len(line) > MAX_LINE_CHARS:
+            continue  # reported as line-too-long; never run patterns on it
         # Markdown emphasis (_x_, __x__) would defeat patterns that end at a word
         # boundary, so also scan the line with edge underscores blanked. Inner
         # underscores (DB_PASSWORD, sk_live_) stay.
@@ -879,6 +917,41 @@ def _frontmatter_privacy_findings(path: str, data: dict, key_lines: dict, fm_end
     return findings
 
 
+def read_limited(path) -> bytes | None:
+    """Read at most MAX_FILE_BYTES + 1 bytes without following a symlink at the final
+    component. Returns None when the file is larger than MAX_FILE_BYTES."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as f:
+        data = f.read(MAX_FILE_BYTES + 1)
+    return None if len(data) > MAX_FILE_BYTES else data
+
+
+def _read_text(path, shown: str) -> tuple[str | None, list[Finding]]:
+    """(text, []) or (None, [finding]) for a file that is too large, unreadable or not
+    UTF-8."""
+    try:
+        data = read_limited(path)
+    except OSError as e:
+        return None, [Finding(shown, 1, "file-error",
+                              f"file could not be read ({type(e).__name__})")]
+    if data is None:
+        return None, [Finding(shown, 1, "file-too-large",
+                              f"file is larger than {MAX_FILE_BYTES} bytes; not checked")]
+    try:
+        return data.decode("utf-8"), []
+    except UnicodeDecodeError:
+        return None, [Finding(shown, 1, "encoding", "file is not valid UTF-8")]
+
+
+def _long_line_findings(path: str, text: str) -> list[Finding]:
+    return [
+        Finding(path, ln, "line-too-long",
+                f"line is longer than {MAX_LINE_CHARS} characters; not scanned")
+        for ln, line in enumerate(_normalize(text).split("\n"), 1)
+        if len(line) > MAX_LINE_CHARS
+    ]
+
+
 def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dict | None, str, int]:
     try:
         data, body, body_line = parse_frontmatter(text)
@@ -898,7 +971,7 @@ def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dic
 
 def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     path = str(path)
-    findings: list[Finding] = []
+    findings: list[Finding] = _long_line_findings(path, text)
     lines = _normalize(text).split("\n")
 
     m = INTAKE_NAME_RE.match(Path(path).name)
@@ -1244,7 +1317,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     """Validate a proposal. config is the parsed publisher-config.json (deny list,
     writable roots); vault_root enables the source_events existence check."""
     path = str(path)
-    findings: list[Finding] = []
+    findings: list[Finding] = _long_line_findings(path, text)
     lines = _normalize(text).split("\n")
 
     m = PROPOSAL_NAME_RE.match(Path(path).name)
@@ -1450,7 +1523,15 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
             CONFIG_PATH, 1, "config-json", "config is not a readable regular file"
         )]
     try:
-        config = json.loads((Path(root) / CONFIG_PATH).read_text(encoding="utf-8"))
+        data = read_limited(Path(root) / CONFIG_PATH)
+        if data is None:
+            return _fail_closed(), [Finding(CONFIG_PATH, 1, "file-too-large",
+                                            f"config is larger than {MAX_FILE_BYTES} bytes")]
+        text = data.decode("utf-8")
+        long_lines = _long_line_findings(CONFIG_PATH, text)
+        if long_lines:
+            return _fail_closed(), long_lines
+        config = json.loads(text)
     except json.JSONDecodeError as e:
         return _fail_closed(), [Finding(
             CONFIG_PATH, e.lineno, "config-json",
@@ -1550,7 +1631,7 @@ def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
     findings = []
     lines = _normalize(text).split("\n")
     for ln, (line, is_code) in enumerate(zip(lines, _code_lines(lines), strict=True), 1):
-        if is_code:
+        if is_code or len(line) > MAX_LINE_CHARS:  # long lines are reported elsewhere
             continue
         line = _mask_inline_code(line)
         for index, link in enumerate(_WIKI_LINK_RE.finditer(line), 1):
@@ -1590,10 +1671,9 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
                             "intake/ only holds Markdown intake notes and proposals; not read",
                             "warning")]
         return []  # attachments elsewhere are ignored
-    try:
-        text = (root / rel).read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return [Finding(rel, 1, "encoding", "file is not valid UTF-8")]
+    text, problems = _read_text(root / rel, rel)
+    if text is None:
+        return problems
 
     if parts[0] == "intake":
         if len(parts) == 2:
@@ -1608,7 +1688,7 @@ def _check_vault_file(root: Path, rel: str, files: set[str], config: dict | None
             rel, 1, "intake-layout", "intake/ may only hold intake notes and proposals/", "warning"
         )]
 
-    findings: list[Finding] = []
+    findings: list[Finding] = _long_line_findings(rel, text)
     data, parse_failed = None, False
     try:
         data, _, _ = parse_frontmatter(text)
@@ -1683,10 +1763,9 @@ def validate_single_file(path) -> list[Finding]:
         for folder in folders:
             if os.path.islink(folder.absolute()):
                 return [Finding(str(folder), 1, "symlink", "folder is a symlink; not followed")]
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return [Finding(str(path), 1, "encoding", "file is not valid UTF-8")]
+        text, problems = _read_text(path, str(path))
+        if text is None:
+            return problems
         if not is_proposal:
             return validate_intake_file(str(path), text, load_schema("intake"))
         root = parent.parent.parent if parent.parent.name == "intake" else None
