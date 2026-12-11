@@ -78,8 +78,9 @@ class ProposalTests(unittest.TestCase):
             name = "2026-01-15-0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f-coder.md"
             intake = Path(vault, "intake", name)
             intake.parent.mkdir()
-            intake.write_text("x", encoding="utf-8")
-            self.assertEqual(rules(VALID, vault_root=vault), {"source-hash-mismatch"})
+            intake.write_text("x", encoding="utf-8")  # no frontmatter: no event_id either
+            self.assertEqual(rules(VALID, vault_root=vault),
+                             {"source-hash-mismatch", "source-event-mismatch"})
             intake.write_bytes((FIX.parent / "intake" / name).read_bytes())
             self.assertEqual(run(VALID, vault_root=vault), [])
 
@@ -130,8 +131,11 @@ class ProposalTests(unittest.TestCase):
         )
         self.assertEqual(rules(VALID.replace("## Operations", "## Ops")), {"missing-section"})
         self.assertEqual(rules(VALID.replace("| quote |", "| excerpt |")), {"claims-table"})
-        self.assertEqual(rules(VALID.replace("| verified_direct |", "| maybe |")), {"claims-table"})
-        self.assertEqual(rules(VALID.replace("| apply |", "|")), {"claims-table"})
+        # VALID is auto_apply, so a row without verified_direct is also ineligible.
+        self.assertEqual(rules(VALID.replace("| verified_direct |", "| maybe |")),
+                         {"claims-table", "auto-apply-ineligible"})
+        self.assertEqual(rules(VALID.replace("| apply |", "|")),
+                         {"claims-table", "auto-apply-ineligible"})
         self.assertEqual(
             rules(VALID.replace("## Operations", "## Claims & Provenance\n\n## Operations")),
             {"duplicate-section"},

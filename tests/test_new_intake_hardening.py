@@ -258,19 +258,16 @@ class AtomicPublishTests(Base):
         self.assertEqual({(f.rule, f.severity) for f in found}, {("intake-layout", "warning")})
         self.assertEqual(run(*self.args())[0], 0)
 
-    def test_link_unsupported_falls_back(self):
-        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links")):
-            self.assertEqual(run(*self.args())[0], 0)
-            self.assertEqual(run(*self.args())[0], 0)  # identical retry
-            self.assertEqual(run(*self.args(source="Other"))[0], 1)
-        self.assertEqual(self.leftovers(), [NAME])
-        self.assert_valid_vault()
-
-    def test_fallback_write_failure_removes_only_its_own_file(self):
-        with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")), \
-                mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "simulated")):
-            self.assertEqual(run(*self.args())[0], 1)
-        self.assertEqual(self.leftovers(), [])
+    def test_link_unsupported_refuses(self):
+        # Slice 3 (N4): no direct-create fallback; without link() nothing is published.
+        for err in (errno.EPERM, errno.ENOTSUP):
+            with self.subTest(err=err), \
+                    mock.patch.object(os, "link", side_effect=OSError(err, "no links")):
+                code, out, err_text = run(*self.args())
+                self.assertEqual(code, 1)
+                self.assertIn("[publish-unsupported]", out)
+                self.assertIn("nothing written", err_text)
+                self.assertEqual(self.leftovers(), [])
 
 
 class ExtrasTests(Base):

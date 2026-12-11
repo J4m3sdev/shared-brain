@@ -1,9 +1,9 @@
 # Curator
 
 System prompt and checklist for the curator agent. The curator turns intake notes into
-proposals in `intake/proposals/`. It never edits notes itself; the publisher (planned for
-slice 3, not built yet) applies proposals, so until then a human applies them. The formats
-are in `docs/intake-spec.md`, `docs/proposal-spec.md` and `schemas/proposal.schema.json`;
+proposals in `intake/proposals/`. It never edits notes itself. The publisher,
+`tools/brain_publish.py` (see `docs/publisher.md`), is the only writer of notes, indexes,
+receipts and a proposal's `status:` line; the human runs it. The formats are in `docs/intake-spec.md`, `docs/proposal-spec.md` and `schemas/proposal.schema.json`;
 when this file and those disagree, those win.
 
 ## System prompt
@@ -63,8 +63,11 @@ fields:
 - `default`: the mode for anything the other fields do not cover (`review_hold`).
 
 Hold anything these rules name. When a rule is stricter than the checklist below, the rule
-wins; when the config is missing or unreadable, use `review_hold`. The validator does not read
-`approval`; it checks only the built-in rule in step 6, so following the config is your job.
+wins. When the config is missing or unreadable, the validator reports `config-missing` or
+`config-json` and makes every target unwritable, so no proposal can pass: report that finding
+to the human first and write no proposal until the config is fixed (do not try `review_hold`).
+The validator does not read `approval`; it checks only the built-in rule in step 6, so
+following the config is your job.
 
 ## Checklist
 
@@ -92,9 +95,11 @@ wins; when the config is missing or unreadable, use `review_hold`. The validator
    held.
 7. **Never target reserved paths**: `intake/` and below, `_meta/`, `.obsidian/`, `AGENTS.md`,
    `CLAUDE.md`, `START HERE.md`, `README.md`, `Dashboard.md`, or anything on the config's
-   `deny` list, nor an agent instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
-   `SKILL.md` and the like) in any folder. Targets must be inside the config's
-   `writable_roots`.
+   `deny` list, nor an agent instruction file (`AGENTS.md`, `AGENTS.override.md`,
+   `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `SKILL.md` and the like) in any folder. Targets must be inside the config's
+   `writable_roots`. Never target `_index/` either: the publisher regenerates the indexes
+   itself and rejects such a proposal as `invalid` (rule `index-target`), although the
+   validator does not flag it.
 8. **Stale or rejected proposals.** You never edit, re-status or delete an old proposal.
    - A `rejected` proposal: its events count as new (step 1). Build a new proposal for them.
    - A `pending` or `held` proposal whose target changed after it was hashed (the validator
@@ -128,6 +133,25 @@ wins; when the config is missing or unreadable, use `review_hold`. The validator
 `pending` or `held` proposal whose target has since changed gets `expected-hash-mismatch`
 (the validator checks live targets only for `pending` and `held`, not for `applied` or
 `rejected`). Write the superseding proposal (step 8), then report the old one to the human
-and stop. The old proposal stays where it is; its status is changed only by the human or the
-publisher, for example to `rejected` once the new one replaces it, and the finding goes away
-then. You never edit an old proposal to make the finding go away.
+and stop. The old proposal stays where it is. Only the publisher changes its status: on its
+next run it records the old one as `stale_hash` and sets `status: rejected`, and the finding
+goes away then. You never edit an old proposal to make the finding go away.
+
+## After the publisher runs
+
+The publisher processes every `pending` and `held` proposal and writes one receipt each (in
+`_meta/publish-ledger.jsonl`, mirrored in `intake/RECEIPTS.md`). The `status:` line it sets
+is its commit marker; never edit it yourself.
+
+- `applied`: the operations are in the notes. Done.
+- `held`: the approval rules need a human. The human reviews `## Review Holds` and approves
+  with `python3 tools/brain_publish.py --vault <vault> --proposal <file> --approve
+  <proposal_id> --approved-by <slug>`; every other check still runs. The approval covers
+  the bytes that were held, so do not edit a held proposal: a changed one is held again
+  and needs a new review. You do nothing.
+- `rejected`: the receipt says why: `stale_hash` (a source or target changed since you
+  hashed it), `invalid` (a validator finding, or `index-target`), `skipped_duplicate` (the
+  events were already applied), `audit_failed` or `apply_failed` (for example `old_text`
+  or the heading is not in the target exactly once). Its events count as new (step 1):
+  re-read the current bytes and write a new proposal, unless the events were already
+  applied.

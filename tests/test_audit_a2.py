@@ -267,7 +267,7 @@ class PrivacyTests(unittest.TestCase):
             "pass" + 'word = "hunter2hunter2"',
             '{"tok' + 'en": "a1b2c3d4e5f6"}',
             "api_" + "key: a1b2c3d4e5",
-            "DB_" + "PASSWORD=letmein",
+            "DB_PASS" + "WORD=letmein",
         ):
             with self.subTest(text=text):
                 self.assertIn("secret-assignment", self.names(text))

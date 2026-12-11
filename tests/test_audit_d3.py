@@ -294,7 +294,8 @@ class HtmlCommentTests(unittest.TestCase):
         text = text.rstrip("\n") + "\n-->\n"
         found = [f for f in validate_proposal_file(PROPOSAL_NAME, text, SCHEMAS["proposal"],
                                                    CONFIG) if f.rule == "html-comment"]
-        self.assertEqual([(f.severity, f.message.count("<")) for f in found], [("error", 0)])
+        # Slice 3: the stray closing '-->' is reported too.
+        self.assertEqual([(f.severity, f.message.count("<")) for f in found], [("error", 0)] * 2)
         fenced = live(PROPOSAL).replace('"text": "- 2026', '"text": "<!-- x --> - 2026')
         self.assertNotIn("html-comment", rules_of(validate_proposal_file(
             PROPOSAL_NAME, fenced, SCHEMAS["proposal"], CONFIG)))

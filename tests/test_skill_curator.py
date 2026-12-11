@@ -107,6 +107,11 @@ class CuratorTests(unittest.TestCase):
         self.assertEqual(len(levels), len(set(levels)))
         self.assertEqual(set(levels), set(bv.VERIFICATION_LEVELS))
         self.assertEqual(named("Verification levels:"), set(levels))
+        # The spec declares the same list (slice 3, N15).
+        spec = (ROOT / "docs" / "proposal-spec.md").read_text(encoding="utf-8")
+        declared = next(ln for ln in spec.splitlines() if ln.startswith("`verification` is "))
+        self.assertEqual(set(re.findall(r"`([a-z_]+)`", declared.split("(", 1)[0]))
+                         - {"verification"}, set(levels))
         words = set(re.findall(r"`([^`]+)`", CURATOR))
         # Config condition names such as unverified_claim are not levels.
         levelish = {w for w in words if re.search(r"verified|claim|contradict", w)}

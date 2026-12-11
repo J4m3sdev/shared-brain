@@ -1,0 +1,13 @@
+# Privacy-lint allow-list (tools/brain_lint_privacy.py, see docs/privacy.md).
+# Each entry allows exactly <count> lines with hits of one rule in one file: one more
+# or one fewer hit and the entry allows nothing. Only files that document the patterns
+# themselves belong here; tests build such strings at runtime instead.
+# <path> <rule> <count>  # why (required)
+docs/intake-spec.md privacy-email-address 1  # html-block rule: names the one-label email autolink form it treats as email
+docs/intake-spec.md privacy-ipv6-address 1  # privacy pattern table: the loopback and link-local forms the pattern covers
+docs/intake-spec.md privacy-url-credentials 1  # privacy pattern table: the scheme-user-password shape the pattern covers
+docs/proposal-spec.md privacy-email-address 1  # html-block rule: names the one-label email autolink form
+tools/brain_validate.py privacy-email-address 6  # EMAIL_AUTOLINK and email pattern source and comments
+tools/brain_validate.py privacy-ipv6-address 3  # IPv6 pattern source (loopback and compressed forms)
+tools/brain_validate.py privacy-url-credentials 3  # _UrlCredentials docstring and pattern description
+tools/brain_validate.py privacy-secret-assignment 1  # comment listing what secret-assignment matches

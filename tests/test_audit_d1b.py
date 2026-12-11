@@ -42,7 +42,7 @@ CONFIG_TEXT = (Path(__file__).resolve().parent.parent / "vault-template" / CONFI
 MAC = ":".join(["02", "00", "5e", "10", "20", "30"])
 IPV6 = "fe80" + "::" + "1"
 LOOPBACK6 = "::" + "1"
-SECRET = "Xy7pQ2rT9"
+SECRET = "Xy7p" + "Q2rT9"
 
 
 def names(text):
@@ -108,12 +108,12 @@ class NewPatternTests(unittest.TestCase):
                    ["https://" + "git.example" + ".test/x", "see https://:@x", "a://:"])
 
     def test_basic_auth(self):
-        token = base64.b64encode(b"sam:" + b"Pa55word").decode()
+        creds = base64.b64encode(b"sam:" + b"Pa55word").decode()
         self.check("basic-auth",
-                   ["Authorization: Basic " + token, "-H 'authorization: basic " + token + "'",
-                    "authorization=Basic " + token, '"Authorization": "Basic ' + token + '"'],
+                   ["Authorization: Basic " + creds, "-H 'authorization: basic " + creds + "'",
+                    "authorization=Basic " + creds, '"Authorization": "Basic ' + creds + '"'],
                    ["Authorization: Basic authentication is used",
-                    "Authorization: Basic Authentication", "Basic " + token,
+                    "Authorization: Basic Authentication", "Basic " + creds,
                     "Authorization: Basic abc", "Authorization: Bearer abc"])
 
     def test_new_patterns_are_linear(self):

@@ -25,6 +25,7 @@ jobs:
           python-version: "3.12"
       - run: pip install ruff==0.17.7
       - run: ruff check .
+      - run: python3 tools/brain_lint_privacy.py
       - name: Unit tests (Python 3.12; fails if no test ran)
         shell: bash
         run: |
@@ -34,6 +35,7 @@ jobs:
       - run: python3 tools/brain_validate.py vault-template --strict
       - run: python3 tools/brain_validate.py examples/vault-sample --strict
       - run: python3 tools/brain_new_intake.py --vault vault-template --agent ci --scope ci --source "CI dry run" --dry-run
+      - run: python3 tools/brain_publish.py --vault vault-template --dry-run
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10"
