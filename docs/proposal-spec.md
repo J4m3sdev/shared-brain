@@ -43,7 +43,7 @@ A Markdown table with exactly these columns, in this order, and at least one row
 | --- | --- | --- | --- | --- | --- | --- |
 | Launch waits on the contact form fix | verified_direct | launch checklist | 2026-01-15 | 2026-01-15 | "blocked on contact form" | apply |
 
-`verification` is `reported_claim`, `verified_direct` or `contradiction`.
+`verification` is `reported_claim`, `verified_direct` or `contradiction`. The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
 
 ### `## Review Holds` (required when `mode: review_hold`)
 
@@ -61,7 +61,17 @@ Exactly one fenced block tagged `json`, holding `{"operations": [...]}` with at 
 
 `expected_sha256` is the 64-hex hash of the target file as the curator saw it, so the publisher can refuse stale edits. No other fields are allowed on an operation.
 
-Every `path` must be vault-relative (no leading `/`, no drive letter), with no `..`, empty or `.` segments. When the vault has `_meta/publisher-config.json`, the path must not match its `deny` list and must sit under its `writable_roots`. Matching ignores case.
+Every `path` must be vault-relative (no leading `/`, no drive letter), with no `..`, empty or `.` segments. It must also not contain control characters (including newline and carriage return), bidi or other Unicode format characters, or `:`; no segment may end with a space or a dot, and no segment may start with `.` (no dot-files or dot-folders).
+
+When the vault has `_meta/publisher-config.json`:
+
+- The path must not match the `deny` list. A folder entry such as `intake/` denies the folder itself and everything below it.
+- The path must be a file below a `writable_roots` folder entry (never the folder itself, so `projects` and `projects/` are rejected), or exactly equal to a file entry such as `Current State.md`.
+- Matching ignores case.
+
+Proposal operations can never target `intake/` or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).
+
+When the vault root is known, a path that passes through a symlink, or resolves outside the vault, is rejected as well.
 
 ## Rule ids
 
@@ -75,16 +85,20 @@ Every `path` must be vault-relative (no leading `/`, no drive letter), with no `
 | `filename-mismatch` | `proposal_id` differs from the filename. |
 | `source-event-mismatch` | An `event_id` differs from the uuid in its `intake_path`. |
 | `source-event-missing` | Warning: the `intake_path` file is not in the vault. |
+| `symlink` | An `intake_path` is a symlink (not followed), or the proposal file itself is a symlink. |
 | `missing-section` | A required section is missing. |
 | `duplicate-section` | A section heading appears twice. |
-| `claims-table` | Claims table missing, wrong columns, no rows, wrong cell count, or bad verification level. |
+| `claims-table` | Claims table missing, wrong columns, bad separator row, no rows, wrong cell count, or bad verification level. |
+| `claims-empty-cell` | Error when a `claim`, `source` or `disposition` cell is empty; warning for any other empty cell. |
 | `review-holds` | `## Review Holds` is empty in `review_hold` mode. |
 | `operations-block` | Not exactly one `json` block, or an unclosed fence. |
-| `operations-json` | The block is not valid JSON (reported at the failing line). |
+| `operations-json` | The block is not valid JSON (reported at the failing line), or is too deeply nested to parse. |
 | `operations-schema` | The JSON fails `$defs.operations`. |
-| `op-path` | Absolute path, `..`, or empty segment. |
+| `op-path` | Absolute path, `..`, empty or `.` segment, control or format character, `:`, a segment ending in a space or dot, or a dot-file or dot-folder. |
 | `op-denied` | Path matches the config `deny` list. |
-| `op-not-writable` | Path is outside the config `writable_roots`. |
+| `op-not-writable` | Path is not a file below a writable folder or an exact writable file, or names a writable folder itself. |
+| `op-symlink` | With a known vault root: the path passes through a symlink or resolves outside the vault. |
+| `privacy-<name>` | A privacy pattern matched anywhere in the proposal file (same patterns as [intake notes](intake-spec.md#privacy-patterns)). |
 
 ## Vault-level rules
 
@@ -97,16 +111,18 @@ When you run the validator on a whole vault, it also checks the notes outside `i
 | `note-category` | `category` does not match the note's folder. |
 | `index-type` | An `_index/*.md` file lacks `type: index`. |
 | `template-frontmatter` | A template lacks frontmatter or a `type` field. Placeholders and links in templates are not checked. |
-| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in code. Intake and proposal bodies are not link-checked. |
+| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in inline code, fenced code blocks (at any indentation), and indented code blocks. Intake and proposal bodies are not link-checked. |
 | `intake-layout` | Warning: a file in an unexpected place under `intake/`. |
-| `config-json` | `_meta/publisher-config.json` is not a valid JSON object. |
+| `config-json` | `_meta/publisher-config.json` is not a valid JSON object, is missing `writable_roots`, or its `writable_roots` or `deny` is not a list of non-empty strings. A broken config fails closed: nothing is writable. `"writable_roots": []` is valid and also means nothing is writable. |
 | `encoding` | A Markdown file is not valid UTF-8. |
+| `symlink` | A file or folder in the vault is a symlink. It is reported, not followed or read; broken links and loops are harmless. |
+| `file-error` | An unexpected error while checking one file. The message names only the exception class; the rest of the vault is still checked. |
 
 A folder that contains only `intake/` (with `intake/proposals/`) is treated as an examples folder, and only its intake notes and proposals are checked.
 
 ## Examples
 
-`examples/vault-sample/` uses that layout. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/` so the hashes hold on every OS.
+`examples/vault-sample/` uses that layout. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/`, `vault-template/` and `schemas/` so the hashes hold on every OS. The tests also check that each operation's `expected_sha256` matches the current `vault-template/projects/example-acme-website.md`.
 
 ## Command line
 
@@ -114,4 +130,4 @@ A folder that contains only `intake/` (with `intake/proposals/`) is treated as a
 python3 tools/brain_validate.py <vault-or-file> [--strict] [--format text|json]
 ```
 
-Output is sorted `path:line: [rule-id] message`, with warnings marked `warning:`. The exit code is `0` when there are no errors, `1` when there are findings (warnings only count with `--strict`), and `2` for usage or internal errors. A single file is checked as an intake note if its folder is `intake/`, or as a proposal if its folder is `proposals/`.
+Output is sorted `path:line: [rule-id] message`, with warnings marked `warning:`. The exit code is `0` when there are no errors, `1` when there are findings (warnings only count with `--strict`), and `2` for usage or internal errors. A single file is checked as an intake note if its folder is `intake/`, or as a proposal if its folder is `proposals/` (a `README.md` there is not a proposal). A non-UTF-8 file gives an `encoding` finding and a symlinked file a `symlink` finding (exit 1).

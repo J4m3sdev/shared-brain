@@ -22,4 +22,10 @@ Rotate the secret first. Then write a new intake note flagging the problem so a 
 
 ## Tooling
 
-A full privacy lint that scans intake and proposals for these patterns is planned for slice 3 and does not exist yet. Until then, these rules are enforced by agent instructions and human review.
+What exists today: `tools/brain_validate.py` privacy-scans every intake note and every proposal file, line by line, with the patterns in its `PRIVACY_PATTERNS` table. Each hit is a `privacy-<name>` error. The patterns cover IPv4 and IPv6 addresses (including `::1`), MAC addresses, tailnet and internal hostnames (`.local`, `.lan`, `.internal`, `.intranet`, `.corp`, `.localdomain`, `home.arpa`), email addresses, credentials in URLs, private key and PGP private key blocks, common token formats (GitHub, `sk-` style, `sk_live_`/`sk_test_` style, Google API keys, JWTs, AWS access key ids, Slack, bearer tokens), and secrets assigned to keys such as `password` or `api_key`. See [intake-spec.md](intake-spec.md#privacy-patterns) for the exact names.
+
+Not covered today:
+
+- Canonical notes (`projects/`, `people/` and the other note folders) are intentionally not scanned in slice 1. They are meant to be written only from scanned proposals, and humans may edit them directly.
+- The patterns catch common formats, not every secret. Agent instructions and human review still matter.
+- A standalone, repo-wide privacy lint is planned for slice 3 and does not exist yet.

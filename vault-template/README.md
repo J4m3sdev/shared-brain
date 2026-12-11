@@ -5,3 +5,7 @@ This folder is a shared memory for people and AI agents. Copy it, open it in Obs
 - Start with [[START HERE]].
 - Agents follow [[AGENTS]].
 - Active work lives in [[Current State]].
+
+## How changes happen
+
+Agents never edit notes. They create intake notes in `intake/` (format in `intake/README.md`). The curator agent writes proposals in `intake/proposals/`, and the publisher applies them to the notes. Proposal operations can never target `intake/` or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).

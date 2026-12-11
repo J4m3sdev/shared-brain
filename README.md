@@ -71,7 +71,7 @@ Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable
 
 ## Status
 
-Slice 1 (vault template, docs, intake format, validator) is in progress. Slices 2 to 4 are planned and **not built yet**: the agent skill, the curator, the publisher and privacy lint, and the sync guides.
+Slice 1 is in progress: the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults and privacy-scans every intake note and proposal file (canonical notes are intentionally not scanned in slice 1). Slices 2 to 4 are planned and **not built yet**: the agent skill, the curator, the publisher, a standalone repo-wide privacy lint, and the sync guides.
 
 ## What this is not
 

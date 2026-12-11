@@ -13,7 +13,7 @@ Quality rules for every note in this vault, whoever writes it.
 - Every fact carries a source and a verification level: `reported_claim`, `verified_direct`, or `contradiction`.
 - Correct with dated entries. Never silently rewrite or delete a past statement; mark it superseded and say why.
 - Summarise; do not paste raw logs, transcripts, or config files.
-- No secrets, network identifiers, or personal data (see the privacy rules in the shared-brain docs).
+- No secrets, network identifiers, or personal data.
 
 ## Source-to-note review questions
 
@@ -38,9 +38,13 @@ Before a claim moves from intake into a note, the curator asks:
 
 `_meta/publisher-config.json` controls what the publisher may do. JSON has no comments, so the fields are described here:
 
-- `writable_roots`: folders (ending in `/`) and single files the publisher may write. Everything else is off limits.
-- `deny`: paths the publisher must never write, even if a writable root would allow it: the intake inbox, this `_meta/` folder, Obsidian settings, and the root instruction files.
-- `approval.auto_apply`: operation kinds applied without a human, when the change is additive.
-- `approval.review_hold`: operation kinds that always wait for human approval.
+- `writable_roots` (required list): folders ending in `/` (a proposal may target files below them, never the folder itself) and single files such as `Current State.md`. An empty list means nothing is writable.
+- `deny` (list): paths proposal operations must never target, even inside a writable root: the intake inbox, this `_meta/` folder, Obsidian settings, and the root instruction files.
+- `publisher_generated`: files the publisher writes itself, outside any proposal. Only `intake/RECEIPTS.md`.
+- `approval.auto_apply`: operation kinds (`create_file`, `append_under_heading`) applied without a human, when nothing in `review_hold_conditions` applies.
+- `approval.review_hold`: operation kinds (`replace_once`) that always wait for human approval.
+- `approval.review_hold_conditions`: situations that force a hold whatever the operation: `contradiction`, `unverified_claim`, `delete`, `rename`, `status_change`, `current_state_rewrite`.
 - `approval.auto_apply_requires_verification`: the minimum claim level for automatic application; anything weaker is held.
 - `approval.default`: what happens to an operation kind not listed above.
+
+Proposal operations can never target `intake/` or anything on the `deny` list. Separately, the publisher itself writes exactly one generated file there, `intake/RECEIPTS.md` (listed under `publisher_generated`).

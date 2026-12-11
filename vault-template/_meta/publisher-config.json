@@ -21,20 +21,24 @@
     "START HERE.md",
     "README.md"
   ],
+  "publisher_generated": [
+    "intake/RECEIPTS.md"
+  ],
   "approval": {
     "auto_apply": [
-      "create_note",
-      "append_dated_entry",
-      "add_source",
-      "update_index"
+      "create_file",
+      "append_under_heading"
     ],
     "review_hold": [
-      "replace_text",
-      "delete_note",
-      "rename_note",
-      "change_status",
-      "update_current_state",
-      "contradiction"
+      "replace_once"
+    ],
+    "review_hold_conditions": [
+      "contradiction",
+      "unverified_claim",
+      "delete",
+      "rename",
+      "status_change",
+      "current_state_rewrite"
     ],
     "auto_apply_requires_verification": "verified_direct",
     "default": "review_hold"

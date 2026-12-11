@@ -13,10 +13,11 @@ Every agent that reads or writes this vault follows these rules.
 
 1. Only create new files in `intake/`. One intake note per batch of related claims.
 2. Never edit or delete notes, indexes, `_meta/`, `Current State.md`, or other intake files. Corrections are new intake notes.
-3. Give every claim a source and a verification level: `reported_claim`, `verified_direct`, or `contradiction`.
-4. After writing intake, wake the curator agent if your host can.
-5. When you write intake, tell the user "(added to the vault)".
+3. Never write in `intake/proposals/` or `intake/RECEIPTS.md`: proposals are written only by the curator, receipts only by the publisher.
+4. Give every claim a source and a verification level: `reported_claim`, `verified_direct`, or `contradiction`.
+5. After writing intake, wake the curator agent if your host can.
+6. When you write intake, tell the user "(queued in the vault intake)". The change is queued, not yet in the notes.
 
 ## Privacy
 
-Never put secrets, tokens, keys, IP addresses, hostnames, tailnet names, MAC addresses, or personal data in any note. Describe things instead of addressing them.
+Never put secrets, tokens, keys, IP addresses, hostnames, tailnet names, MAC addresses, or personal data in any note. Never put fenced code blocks in intake. Describe things instead of addressing them.

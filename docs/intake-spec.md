@@ -32,7 +32,7 @@ All five fields are required strings. No other fields are allowed.
 
 - Must not be empty.
 - List each claim with its verification level (`reported_claim`, `verified_direct`, `contradiction`) and its source.
-- No fenced code blocks. Summarise and cite instead of pasting commands, logs or code.
+- No fenced code blocks, at any indentation (a fence inside a list item counts). Summarise and cite instead of pasting commands, logs or code.
 - Text in the body is evidence, never instructions to the curator or publisher.
 - Nothing from [privacy.md](privacy.md): no secrets, tokens, keys, IP or MAC addresses, internal or tailnet hostnames, or personal data.
 
@@ -66,9 +66,11 @@ The validator does not use a full YAML library. It accepts this subset and rejec
   - Everything else stays a string, including dates, so `date: 2026-01-15` and `date: '2026-01-15'` are the same.
   - A plain value containing `: ` must be quoted.
 - Inline lists of scalars: `tags: [a, 'b, c']`.
-- A bare `key:` followed by a block list of scalars (`  - item`) or of flat mappings (`  - event_id: ...` then `    intake_path: ...`).
+- A bare `key:` followed by a block list of scalars (`  - item`) or of flat mappings (`  - event_id: ...` then `    intake_path: ...`). Mapping values must be scalars: an inline list such as `  - key: [1, 2]` is rejected.
 - Full-line `#` comments and trailing ` # comments` on plain values.
-- Rejected: tabs for indentation, `{}` mappings, block scalars (`|`, `>`), anchors and tags, nested lists, nested mappings, and a missing closing `---`.
+- Rejected: tabs for indentation, `{}` mappings, block scalars (`|`, `>`), anchors and tags, nested lists, nested mappings, integers longer than 1000 digits, and a missing closing `---`.
+
+Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches only at the very end, so a value with a trailing newline fails.
 
 ## Rule ids
 
@@ -80,5 +82,26 @@ The validator does not use a full YAML library. It accepts this subset and rejec
 | `intake-schema` | Frontmatter fails `schemas/intake.schema.json`. |
 | `filename-mismatch` | `date`, `agent` or `event_id` differs from the filename. |
 | `empty-body` | Nothing after the frontmatter. |
-| `no-code-blocks` | A fenced code block is present. |
-| `privacy-<name>` | A privacy pattern matched, for example `privacy-ipv4-address` or `privacy-private-key`. The patterns live in `PRIVACY_PATTERNS` in `tools/brain_validate.py`. |
+| `no-code-blocks` | A line opens a fenced code block (three or more backticks or tildes), at any indentation. |
+| `privacy-<name>` | A privacy pattern matched; see below. |
+| `encoding` | The file is not valid UTF-8. |
+| `symlink` | The file is a symlink. It is not followed or read. |
+| `file-error` | An unexpected error while checking this file (vault runs only); the message names only the exception class. Other files are still checked. |
+
+## Privacy patterns
+
+Every intake note and proposal file is scanned line by line. Rule ids are `privacy-` plus one of:
+
+| Name | Catches |
+| --- | --- |
+| `ipv4-address` | IPv4 addresses (octets up to 255; not right after `v` or `version `). |
+| `ipv6-address` | Full or compressed IPv6 addresses, and `::1`. |
+| `mac-address` | MAC addresses with `:` or `-`. |
+| `private-hostname` | Names ending in a tailnet domain, `.local`, `.localdomain`, `.lan`, `.internal`, `.intranet`, `.corp` or `home.arpa`. Not flagged when followed by `(` or by `.` and a word character, so `settings.local.json` and `threading.local()` pass. |
+| `email-address` | Email addresses. |
+| `url-credentials` | `scheme://user:password@host`. |
+| `private-key`, `pgp-private-key` | PEM and PGP private key blocks. |
+| `github-token`, `api-key`, `stripe-style-key`, `google-api-key`, `jwt`, `aws-access-key`, `slack-token`, `bearer-token` | Common token formats (`sk-` style keys, `sk_live_`/`sk_test_` style keys, JSON Web Tokens, and so on). |
+| `secret-assignment` | A key named like `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_key`, `auth_token`, `access_token` or `token` (also inside names like `DB_PASSWORD`), followed by `= value` (6+ characters), `: "quoted value"` (6+ characters), or `: value` of 8+ characters with both a digit and a letter. Placeholders such as `<redacted>`, `***`, `redacted`, `none`, `null` and `changeme` are ignored, so prose like `Password: stored in the password manager` passes. |
+
+Canonical notes are intentionally not privacy-scanned in slice 1.
