@@ -104,6 +104,10 @@ When you run the validator on a whole vault, it also checks the notes outside `i
 
 A folder that contains only `intake/` (with `intake/proposals/`) is treated as an examples folder, and only its intake notes and proposals are checked.
 
+## Examples
+
+`examples/vault-sample/` uses that layout. It has three intake notes from the `coder`, `chatbot` and `scheduler` agents and two proposals built from them: an `auto_apply` one that adds verified entries and a `review_hold` one that rewrites text based on a reported claim. Each `source_sha256` is the hash of the intake file's bytes, and `tests/test_examples.py` recomputes them so they cannot drift. `.gitattributes` pins LF line endings under `examples/` so the hashes hold on every OS.
+
 ## Command line
 
 ```sh

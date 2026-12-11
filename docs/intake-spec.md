@@ -53,6 +53,8 @@ event_id: 0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f
 - Sam owns confirming the fix on staging. (reported_claim, Alex in team chat)
 ```
 
+More complete examples, with proposals built from them, are in `examples/vault-sample/intake/`.
+
 ## Supported YAML frontmatter subset
 
 The validator does not use a full YAML library. It accepts this subset and rejects anything else with a line-numbered `frontmatter` error, rather than guessing:

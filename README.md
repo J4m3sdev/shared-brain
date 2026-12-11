@@ -54,6 +54,8 @@ vault-template/      the starter vault you copy
   playbooks/ daily-notes/ content-ideas/
 schemas/             JSON Schemas for intake and proposal frontmatter
 tools/               stdlib-only Python tools (validator)
+examples/
+  vault-sample/       synthetic intake notes and proposals (auto_apply and review_hold)
 tests/               unittest suite and fixtures
 ```
 
@@ -65,7 +67,7 @@ cp -R vault-template ~/my-brain                  # or any folder you open in Obs
 python3 tools/brain_validate.py ~/my-brain --strict
 ```
 
-Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable output. Exit code 0 means clean, 1 means findings, 2 means a usage error. The formats are specified in [docs/intake-spec.md](docs/intake-spec.md) and [docs/proposal-spec.md](docs/proposal-spec.md). Run the tests with `python3 -m unittest discover -s tests`. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
+Requires Python 3.10+ and nothing else. Add `--format json` for machine-readable output. Exit code 0 means clean, 1 means findings, 2 means a usage error. The formats are specified in [docs/intake-spec.md](docs/intake-spec.md) and [docs/proposal-spec.md](docs/proposal-spec.md). Run the tests with `python3 -m unittest discover -s tests`. To see the intake flow end to end, read `examples/vault-sample/` and validate it with `python3 tools/brain_validate.py examples/vault-sample --strict`. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
 
 ## Status
 

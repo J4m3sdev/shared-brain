@@ -5,8 +5,10 @@ This repo is `shared-brain`: a starter Markdown vault (`vault-template/`), docs 
 ## Run checks
 
 ```sh
-python3 tools/brain_validate.py vault-template   # validate the template vault
-python3 -m unittest discover -s tests            # run tests
+python3 tools/brain_validate.py vault-template --strict        # validate the template vault
+python3 tools/brain_validate.py examples/vault-sample --strict  # validate the examples
+python3 -m unittest discover -s tests                         # run tests
+ruff check .                                                  # lint, if ruff is installed (CI runs it)
 ```
 
 ## Rules
