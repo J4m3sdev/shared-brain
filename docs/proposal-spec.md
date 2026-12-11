@@ -45,6 +45,8 @@ A Markdown table with exactly these columns, in this order, and at least one row
 | --- | --- | --- | --- | --- | --- | --- |
 | Launch waits on the contact form fix | verified_direct | launch checklist | 2026-01-15 | 2026-01-15 | "blocked on contact form" | apply |
 
+The section holds exactly one table. Table rows start with `|` after at most 3 spaces; every other line of the section outside fenced code that contains a `|` (a row indented 4+ spaces, a row after a list or quote marker, a second table, or prose with a pipe) is a `claims-table` error. A table inside a fenced block is code and does not count, so the table is then missing.
+
 `verification` is `reported_claim`, `verified_direct` or `contradiction`. The separator row must have exactly 7 cells, each like `---`, `:---`, `---:` or `:---:`. The table ends at the first line that is not a table row; pipe lines inside code fences are ignored. The `claim`, `source` and `disposition` cells must not be empty; other empty cells give a warning.
 
 ### `## Review Holds` (required when `mode: review_hold`)
@@ -55,13 +57,18 @@ Must not be empty. Explain what a human needs to approve and why.
 
 Allowed only when every operation is `create_file` or `append_under_heading` and every claim row's `verification` is `verified_direct` (so no `reported_claim` and no `contradiction`). Anything else must use `review_hold`. Rewrites of `Current State.md` are `replace_once`, so they are always held.
 
-### No raw HTML
+### No raw HTML, no ambiguous structure
 
-A fenced code block opens with a line of three or more backticks (no further backtick on that line) or three or more tildes, indented at most 3 spaces, and closes at a line of at least as many of the same character, indented at most 3 spaces with nothing else on it (CommonMark); one recognizer decides this for every check. Outside fenced and indented code blocks, the body must not contain `<!--` (`html-comment`; `<!--` inside an inline code span is fine) or a line that, after any indentation, starts with `<` followed by a letter, `/`, `!` or `?` (`html-block`: `<style>`, `<script>`, `<details>`, `<div>` and the like). A comment or HTML block could hide a heading, the claims or an operations block from a human reader while tools still see them. A line that starts with an autolink such as `<https://...>` is flagged too; write the URL bare.
+A fenced code block opens with a line of three or more backticks (no further backtick on that line) or three or more tildes, indented at most 3 spaces, and closes at a line of at least as many of the same character, indented at most 3 spaces with nothing else on it (CommonMark); one recognizer decides this for every check. The validator does not model lists and blockquotes; it rejects the constructs where renderers and its own reading could disagree:
+
+- `html-comment`: `<!--` anywhere outside fenced and indented code and inline code spans.
+- `html-block`: outside fenced and indented code and inline code spans, `<` followed by a letter, `/`, `!` or `?` anywhere on a line, so `- <style>`, `> <div hidden>`, `1. <div>` and a mid-line `</style>` all count. A comment or raw HTML could hide a heading, the claims or an operations block from a human reader while tools still see them. CommonMark autolinks are allowed (`<https://www.example.test/a>`, `<scheme:...>` with a 2 to 32 character scheme and no spaces, `<` or `>`, and the email form, which the privacy scan rejects anyway); put any other angle-bracket text in backticks.
+- `ambiguous-fence`: outside recognized fences, a line that after its indentation and any blockquote (`>`) or list (`-`, `*`, `+`, `1.`, `1)`) markers starts like a fence (three or more backticks with no further backtick on the line, or three or more tildes). This covers fences indented 4+ spaces, for example inside a list item, and fences in blockquotes, which a renderer may show as code while the validator reads them as text.
+- In `## Claims & Provenance`, see `claims-table`; in `## Operations`, see `operations-block` below.
 
 ### `## Operations` (required)
 
-Exactly one fenced block tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected.
+Exactly one fenced block, tagged `json` (indented at most 3 spaces; a backtick fence line has no further backtick on it), and no other fenced block or indented code in the section (prose is fine), holding `{"operations": [...]}` with at least one operation. The block must be strict JSON: duplicate member names (at any depth) and `NaN`, `Infinity` or `-Infinity` are rejected.
 
 | `op` | Fields | Notes |
 | --- | --- | --- |
@@ -109,13 +116,14 @@ When the vault root is known, a path that passes through a symlink, resolves out
 | `symlink` | An `intake_path` is a symlink (not followed), or (single-file mode) the proposal file or a folder between the vault root and it is a symlink. |
 | `missing-section` | A required section is missing. |
 | `duplicate-section` | A section heading appears twice. |
-| `claims-table` | Claims table missing, wrong columns, bad separator row, no rows, wrong cell count, or bad verification level. |
+| `claims-table` | Claims table missing, wrong columns, bad separator row, no rows, wrong cell count, or bad verification level; or a line with `\|` in the section outside the one table (indented, behind a list or quote marker, or a second table). |
 | `claims-empty-cell` | Error when a `claim`, `source` or `disposition` cell is empty; warning for any other empty cell. |
 | `review-holds` | `## Review Holds` is empty in `review_hold` mode. |
 | `auto-apply-ineligible` | `mode: auto_apply` with a `replace_once` operation or a claim that is not `verified_direct`. |
 | `html-comment` | The body contains `<!--` outside a code block or inline code span. |
-| `html-block` | A body line outside code starts with `<` and a letter, `/`, `!` or `?` (an HTML block; a line starting with `<!--` is reported as `html-comment`). |
-| `operations-block` | Not exactly one `json` block, or an unclosed fence. |
+| `html-block` | Outside code and inline code spans, a body line holds `<` and a letter, `/`, `!` or `?` anywhere (autolinks excepted; a line with `<!--` is reported as `html-comment`). |
+| `ambiguous-fence` | A fence-shaped line that is not a recognized fence: indented 4+ spaces, or after a list or blockquote marker. |
+| `operations-block` | Not exactly one `json` block, another fenced block or indented code in the section, or an unclosed fence. |
 | `operations-json` | The block is not valid JSON (reported at the failing line), is too deeply nested to parse, or is not strict JSON: a duplicate member name or `NaN`/`Infinity` (reported at the ```` ```json ```` line). |
 | `operations-schema` | The JSON fails `$defs.operations`. |
 | `op-path` | Breaks any of the path rules above (absolute, `..`, empty or `.` segment, forbidden character, trailing space or dot, dot-file or dot-folder, Windows reserved name, or too long), or (vault root known) has a parent that exists but is not a folder. |
@@ -140,7 +148,7 @@ When you run the validator on a whole vault, it also checks the folder itself an
 | `note-category` | `category` does not match the note's folder. |
 | `index-type` | An `_index/*.md` file lacks `type: index`. |
 | `template-frontmatter` | A template lacks frontmatter or a `type` field. Placeholders and links in templates are not checked. |
-| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in inline code, fenced code blocks (indented at most 3 spaces, as described under "No raw HTML") and indented code blocks. Intake and proposal bodies are not link-checked. |
+| `broken-link` | A `[[wiki link]]` does not resolve to a vault file. Targets are vault-relative and case-sensitive, with or without `.md`; `\|text` and `#heading` parts are ignored, and so are links in inline code, fenced code blocks (indented at most 3 spaces, as described under "No raw HTML, no ambiguous structure"), indented code blocks, and a fence inside a list item or blockquote up to its closing fence or the first unindented line without a list or quote marker. Intake and proposal bodies are not link-checked. |
 | `intake-layout` | Warning: a non-Markdown file under `intake/` (not read), a non-empty `.gitkeep` (privacy-scanned), a dot-folder under `intake/`, or a Markdown file in an unexpected place under `intake/` (also checked as an intake note). See [intake-spec.md](intake-spec.md#rule-ids). |
 | `unreadable` | A folder (or the vault root, shown as the path you passed) could not be listed, or an entry could not be inspected. Nothing below it was checked, so this is an error: the scan is incomplete. |
 | `case-conflict` | Two entries in one folder differ only by case, or the inbox folder is not spelled `intake`. |

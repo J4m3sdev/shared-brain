@@ -65,6 +65,9 @@ Proposal statuses: `pending`, `applied`, `held`, `rejected`.
     `## Claims & Provenance` table with the seven columns, a `## Operations` section with
     exactly one `json` block, and `## Review Holds` for `review_hold`. Hash values in the
     frontmatter must be quoted: an all-digit hash would otherwise parse as an integer.
-    No HTML comments or other raw HTML.
+    No HTML comments or other raw HTML anywhere on a line (autolinks such as
+    `<https://www.example.test/a>` are fine; put other angle-bracket text in backticks), no
+    fence inside a list or blockquote, exactly one claims table, and nothing in
+    `## Operations` but prose and the one `json` block.
 11. **Validate.** Run `python3 tools/brain_validate.py <vault> --strict` and fix every finding
     (errors and warnings) before you finish.

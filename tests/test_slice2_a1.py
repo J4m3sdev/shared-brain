@@ -46,8 +46,10 @@ class HiddenOperationsTests(unittest.TestCase):
             text = wrap_ops(lead + "    ```\n<!--", "-->")
             with self.subTest(lead=lead):
                 found = check(text)
-                self.assertEqual([(f.rule, f.line, f.severity) for f in found],
-                                 [("html-comment", line_of(text, "<!--"), "error")])
+                # The PR #2 fix round also reports the 4-space fence as ambiguous.
+                self.assertEqual(sorted((f.rule, f.line, f.severity) for f in found),
+                                 [("ambiguous-fence", line_of(text, "    ```"), "error"),
+                                  ("html-comment", line_of(text, "<!--"), "error")])
 
     def test_html_blocks_are_errors(self):
         for before, after in (("<style>", "</style>"), ("<script>", "</script>"),
