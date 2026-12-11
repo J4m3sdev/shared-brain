@@ -213,7 +213,7 @@ class PrivacyPatternTests(unittest.TestCase):
             "config" + ".local" + ".yml and notes" + ".lan" + ".md",
             "version " + ".".join(["1", "2", "3", "4"]),
             "Version " + ".".join(["2", "0", "1", "7"]),
-            "v" + ".".join(["10", "0", "0", "5"]),
+            "v" + ".".join(["1", "0", "0", "5"]),
             ".".join(["1", "2", "3", "400"]),
             "pass" + "word: changed",
             "pass" + "word: changed.",

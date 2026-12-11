@@ -206,8 +206,8 @@ class CodeDetectionTests(unittest.TestCase):
             "`` a ` [[gone5]] `` is code",  # 15
         ])
         found = bv._link_findings("note.md", text, set())
-        self.assertEqual([(f.line, f.message.split("]]")[0]) for f in found],
-                         [(13, "[[gone3"), (14, "[[gone4")])
+        self.assertEqual([f.line for f in found], [13, 14])
+        self.assertFalse(any("gone" in f.message for f in found))
 
 
 class SingleFileTests(unittest.TestCase):

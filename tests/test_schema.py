@@ -22,7 +22,7 @@ class IntakeSchemaTests(unittest.TestCase):
             ({"date": "2026-1-5"}, "$.date"),
             ({"scope": ""}, "at least 1"),
             ({"source": 5}, "expected string, got integer"),
-            ({"extra": "x"}, "unexpected property 'extra'"),
+            ({"extra": "x"}, "unexpected property #6"),
         ]
         for change, fragment in cases:
             with self.subTest(change=change):
@@ -115,7 +115,7 @@ class ValidatorTests(unittest.TestCase):
         schema = {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
         self.assertEqual(validate_schema({"a": None, "b": "x"}, schema), [])
         self.assertEqual(validate_schema({"a": 1}, schema), [
-            "$.a: expected string or null, got integer"
+            "$.<property #1>: expected string or null, got integer"
         ])
 
 

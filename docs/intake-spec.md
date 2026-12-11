@@ -96,7 +96,7 @@ Every intake note and proposal file is scanned line by line. In proposals, the d
 
 | Name | Catches |
 | --- | --- |
-| `ipv4-address` | IPv4 addresses with octets up to 255. Not flagged right after a digit or dot (part of a longer number), or right after the whole word `v`, `version`, `release`, `build`, `ver` or `rev` (any case), so version strings pass. |
+| `ipv4-address` | IPv4 addresses with octets up to 255. Not flagged right after a digit or dot (part of a longer number), or right after a version word (any case): `v` directly attached or followed by one space, or `version`, `release`, `build`, `ver` or `rev` followed by one space, so version strings pass. The version-word exemption never applies to a number in a private, loopback, link-local, CGNAT or unspecified range (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, 0/8): those are always flagged. |
 | `ipv6-address` | The full 8-group form; compressed forms with two or more groups before `::`, one group before and two or more after, or `::` followed by two or more groups; a two-group `x::y` only when `x` looks like a real prefix (`2xxx`, `3xxx`, `fcxx` to `ffxx`, as in `fe80::1`); and `::1`. So `dead::beef`, `a::b` and `1::2` pass. |
 | `mac-address` | MAC addresses with `:` or `-`. |
 | `private-hostname` | Names ending in a tailnet domain, `.local`, `.localdomain`, `.lan`, `.internal`, `.intranet`, `.corp` or `home.arpa`. Not flagged when followed by `(` or by `.` and a word character, so `settings.local.json` and `threading.local()` pass. |

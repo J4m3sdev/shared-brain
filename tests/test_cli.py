@@ -52,7 +52,7 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(lines, sorted(lines, key=location))
         self.assertTrue(lines[0].endswith(
-            "a.md:2: [broken-link] [[gone]] does not resolve to a vault file"
+            "a.md:2: [broken-link] wiki link #1 on this line does not resolve to a vault file"
         ))
         self.assertIn("3 error(s), 0 warning(s)", err)
 

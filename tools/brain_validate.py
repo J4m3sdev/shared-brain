@@ -41,10 +41,33 @@ class Finding:
 
     def format(self) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
-        return f"{self.path}:{self.line}: [{self.rule}] {prefix}{self.message}"
+        return (f"{safe_text(self.path)}:{self.line}: [{self.rule}] "
+                f"{prefix}{safe_text(self.message, None)}")
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        out["path"] = safe_text(self.path)
+        out["message"] = safe_text(self.message, None)
+        return out
+
+
+_UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
+def safe_text(text: str, limit: int | None = 200) -> str:
+    """Render text (a file name, usually) safely for a terminal or a JSON reader:
+    control, format, surrogate and line-separator characters become \\uXXXX escapes
+    (so undecodable file name bytes show up as \\udcXX), and it is cut to limit chars."""
+    out = []
+    for c in str(text):
+        if unicodedata.category(c) in _UNSAFE_CATEGORIES:
+            out.append(f"\\u{ord(c):04x}" if ord(c) <= 0xFFFF else f"\\U{ord(c):08x}")
+        else:
+            out.append(c)
+    rendered = "".join(out)
+    if limit is not None and len(rendered) > limit:
+        rendered = rendered[: limit - 3] + "..."
+    return rendered
 
 
 def sort_findings(findings) -> list[Finding]:
@@ -118,7 +141,7 @@ def _is_item(body: str) -> bool:
 def _split_key(body: str, ln: int) -> tuple[str, str]:
     m = _KEY_RE.match(body)
     if not m:
-        raise FrontmatterError(ln, f"expected 'key: value', got {body!r}")
+        raise FrontmatterError(ln, "expected 'key: value'")
     return m.group(1), (m.group(2) or "").strip()
 
 
@@ -143,7 +166,7 @@ def _parse_mapping_block(lines: list[str], first: int) -> dict:
             raise FrontmatterError(ln, "unexpected indentation")
         key, rest = _split_key(body, ln)
         if key in data:
-            raise FrontmatterError(ln, f"duplicate key '{key}'")
+            raise FrontmatterError(ln, "duplicate key")
         data[key] = _parse_value(rest, ln) if rest else None
         pending = None if rest else key
         i += 1
@@ -188,19 +211,19 @@ def _parse_block_list(lines: list[str], i: int, first: int) -> tuple[list, int]:
 
 def _set_map_value(mapping: dict, key: str, rest: str, ln: int) -> None:
     if key in mapping:
-        raise FrontmatterError(ln, f"duplicate key '{key}'")
+        raise FrontmatterError(ln, "duplicate key")
     if not rest:
-        raise FrontmatterError(ln, f"key '{key}' has no value (nested blocks are not supported)")
+        raise FrontmatterError(ln, "key has no value (nested blocks are not supported)")
     if rest.startswith("["):
         raise FrontmatterError(
-            ln, f"key '{key}': lists are not allowed inside a list of mappings (flat values only)"
+            ln, "lists are not allowed inside a list of mappings (flat values only)"
         )
     mapping[key] = _parse_value(rest, ln, allow_list=False)
 
 
 def _check_tail(tail: str, ln: int) -> None:
     if tail.strip() and not re.match(r"\s+#", tail):
-        raise FrontmatterError(ln, f"unexpected text after value: {tail.strip()!r}")
+        raise FrontmatterError(ln, "unexpected text after value")
 
 
 def _parse_value(s: str, ln: int, allow_list: bool = True) -> Any:
@@ -234,7 +257,7 @@ def _parse_value(s: str, ln: int, allow_list: bool = True) -> Any:
             raise FrontmatterError(ln, "nested lists are not supported")
         return _parse_inline_list(s, ln)
     if s.startswith(_UNSUPPORTED_START) or _is_item(s):
-        raise FrontmatterError(ln, f"unsupported YAML syntax: {s!r}")
+        raise FrontmatterError(ln, "unsupported YAML syntax")
     return _parse_plain(s, ln)
 
 
@@ -244,7 +267,7 @@ def _parse_plain(s: str, ln: int) -> Any:
         s = s[: m.start()]
     s = s.strip()
     if ": " in s or s.endswith(":"):
-        raise FrontmatterError(ln, f"plain value contains ': '; quote it: {s!r}")
+        raise FrontmatterError(ln, "plain value contains ': ' or ends with ':'; quote it")
     if s in ("null", "Null", "NULL", "~"):
         return None
     if s in ("true", "True", "TRUE"):
@@ -383,7 +406,7 @@ def validate_schema(
         if "minLength" in schema and len(instance) < schema["minLength"]:
             errors.append(f"{path}: must be at least {schema['minLength']} character(s)")
         if "pattern" in schema and not _schema_regex(schema["pattern"]).search(instance):
-            errors.append(f"{path}: {instance!r} does not match pattern {schema['pattern']}")
+            errors.append(f"{path}: does not match pattern {schema['pattern']}")
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -398,13 +421,16 @@ def validate_schema(
                 errors.append(f"{path}: missing required property '{key}'")
         props = schema.get("properties", {})
         extra = schema.get("additionalProperties", True)
-        for key in sorted(instance):
+        # Input-supplied property names are never echoed: only their position.
+        for position, key in enumerate(instance, 1):
             if key in props:
                 errors += validate_schema(instance[key], props[key], defs, f"{path}.{key}")
             elif extra is False:
-                errors.append(f"{path}: unexpected property '{key}'")
+                errors.append(f"{path}: unexpected property #{position}")
             elif isinstance(extra, dict):
-                errors += validate_schema(instance[key], extra, defs, f"{path}.{key}")
+                errors += validate_schema(
+                    instance[key], extra, defs, f"{path}.<property #{position}>"
+                )
 
     if "oneOf" in schema:
         results = [validate_schema(instance, s, defs, path) for s in schema["oneOf"]]
@@ -427,7 +453,7 @@ def validate_schema(
 
 class PrivacyPattern(NamedTuple):
     name: str
-    regex: re.Pattern
+    regex: Any  # a compiled re.Pattern, or any object with a compatible search(line)
     description: str
 
 
@@ -435,13 +461,24 @@ _DOT = r"\."
 _AT = "@"
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _HEX4 = r"[0-9a-f]{1,4}"
-_HEX4_RUN = _HEX4 + r"(?::" + _HEX4 + r"){0,6}"
 # Four-part numbers right after these whole words are versions, not addresses
-# ("ver" followed by a four-part number is exempt; "server" followed by one is not).
+# ("ver" followed by a four-part number is exempt; "server" followed by one is not)...
 _NOT_AFTER_VERSION_WORD = "".join(
     r"(?<!(?<![A-Za-z])(?i:" + word + r"))"
-    for word in ("v", "version ", "release ", "build ", "ver ", "rev ")
+    for word in ("v", "v ", "version ", "release ", "build ", "ver ", "rev ")
 )
+# ...unless the number starts in a private, loopback, link-local, CGNAT or unspecified
+# range (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, 0/8): those are
+# flagged even after a version word.
+_PRIVATE_IPV4_START = r"(?=" + "|".join([
+    "10" + _DOT,
+    "172" + _DOT + r"(?:1[6-9]|2[0-9]|3[01])" + _DOT,
+    "192" + _DOT + "168" + _DOT,
+    "127" + _DOT,
+    "169" + _DOT + "254" + _DOT,
+    "100" + _DOT + r"(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])" + _DOT,
+    "0" + _DOT,
+]) + ")"
 # A two-group compressed form ("x::y") only counts when the first group looks like a
 # real prefix (2xxx, 3xxx, fcxx to ffxx), so dead::beef, a::b and 1::2 are not addresses.
 _IPV6_PREFIX = r"(?:[23][0-9a-f]{3}|f[c-f][0-9a-f]{2})"
@@ -469,22 +506,42 @@ _KEY_WORDS = (
 _PLACEHOLDER = r"(?!(?i:<|\*{3}|redacted\b|none\b|null\b|changeme\b))"
 _VALUE_CHAR = r"""[^\s"'<]"""
 # A key counts as assigned a secret when it is followed by
-#   `= value` (6+ chars), or `: "quoted value"` (6+ chars), or
-#   `: value` where the value is 8+ chars with both a digit and a letter.
+#   `= value` (6+ chars), or `: "quoted value"` (6 to 256 chars), or
+#   `: value` of 8+ chars with a digit and a letter within its first 256 chars.
 # So "Password: stored in the password manager" and "Token: rotated yesterday" are prose.
+# Every repeat is bounded, so each keyword costs at most a few hundred steps.
 _SECRET_VALUE = (
-    r"(?:\s*=\s*[\"']?" + _PLACEHOLDER + _VALUE_CHAR + r"{6,}"
-    + r"|\s*:\s*[\"']" + _PLACEHOLDER + _VALUE_CHAR + r"{6,}[\"']"
-    + r"|\s*:\s*" + _PLACEHOLDER + r"(?=" + _VALUE_CHAR + r"*[0-9])(?=" + _VALUE_CHAR
-    + r"*[A-Za-z])" + _VALUE_CHAR + r"{8,})"
+    r"(?:\s*=\s*[\"']?" + _PLACEHOLDER + _VALUE_CHAR + r"{6}"
+    + r"|\s*:\s*[\"']" + _PLACEHOLDER + _VALUE_CHAR + r"{6,256}[\"']"
+    + r"|\s*:\s*" + _PLACEHOLDER + r"(?=" + _VALUE_CHAR + r"{0,255}[0-9])(?=" + _VALUE_CHAR
+    + r"{0,255}[A-Za-z])" + _VALUE_CHAR + r"{8})"
 )
 _B64URL = r"[A-Za-z0-9_-]"
+
+
+class _UrlCredentials:
+    """Finds scheme://user:password@ in linear time: locate each "://" first, then
+    check for a scheme of at most 32 chars before it and a user:password of at most
+    256 chars each after it."""
+
+    pattern = "scheme://user:password@"
+    _scheme = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}\Z")
+    _userinfo = re.compile(r"[^\s/:" + _AT + r"]{1,256}:[^\s/" + _AT + r"]{1,256}" + _AT)
+
+    def search(self, line: str) -> bool:
+        i = line.find("://")
+        while i != -1:
+            if self._scheme.search(line, max(0, i - 32), i) and self._userinfo.match(line, i + 3):
+                return True
+            i = line.find("://", i + 1)
+        return False
 
 PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "ipv4-address",
         re.compile(
-            r"(?<![0-9.])" + _NOT_AFTER_VERSION_WORD + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
+            r"(?<![0-9.])(?:" + _PRIVATE_IPV4_START + "|" + _NOT_AFTER_VERSION_WORD + ")"
+            + _OCTET + r"(?:" + _DOT + _OCTET + r"){3}"
             + r"(?![0-9]|" + _DOT + r"[0-9])"
         ),
         "IPv4 address literal",
@@ -508,7 +565,8 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "private-hostname",
         re.compile(
-            r"(?<![0-9a-z.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:" + _DOT + r"[a-z0-9-]+)*"
+            r"(?<![0-9a-z.-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:" + _DOT
+            + r"[a-z0-9-]{1,63}){0,30}"
             + _DOT + _PRIVATE_SUFFIX + _HOST_END,
             re.IGNORECASE,
         ),
@@ -517,20 +575,19 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "email-address",
         re.compile(
-            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+" + _AT + r"[A-Za-z0-9-]+(?:" + _DOT
-            + r"[A-Za-z0-9-]+)*" + _DOT + r"[A-Za-z]{2,}\b"
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+" + _AT + r"[A-Za-z0-9-]{1,63}(?:" + _DOT
+            + r"[A-Za-z0-9-]{1,63}){0,30}" + _DOT + r"[A-Za-z]{2,63}\b"
         ),
         "email address",
     ),
     PrivacyPattern(
         "url-credentials",
-        re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:" + _AT + r"]+:[^\s/" + _AT + r"]+" + _AT,
-                   re.IGNORECASE),
+        _UrlCredentials(),
         "user name and password inside a URL",
     ),
     PrivacyPattern(
         "private-key",
-        re.compile("-----" + "BEGIN" + r" (?:[A-Z0-9]+ )*" + "PRIVATE" + " KEY" + "-----"),
+        re.compile("-----" + "BEGIN" + r" (?:[A-Z0-9]{1,32} ){0,8}" + "PRIVATE" + " KEY" + "-----"),
         "PEM private key block",
     ),
     PrivacyPattern(
@@ -541,19 +598,19 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     PrivacyPattern(
         "github-token",
         re.compile(
-            r"\b(?:" + "gh" + r"[pousr]" + "_" + r"[A-Za-z0-9]{20,}|"
-            + "github" + "_pat_" + r"[A-Za-z0-9_]{20,})"
+            r"\b(?:" + "gh" + r"[pousr]" + "_" + r"[A-Za-z0-9]{20}|"
+            + "github" + "_pat_" + r"[A-Za-z0-9_]{20})"
         ),
         "GitHub token",
     ),
     PrivacyPattern(
         "api-key",
-        re.compile(r"(?<![A-Za-z0-9_-])" + "s" + "k-" + r"[A-Za-z0-9_-]{20,}"),
+        re.compile(r"(?<![A-Za-z0-9_-])" + "s" + "k-" + r"[A-Za-z0-9_-]{20}"),
         "secret API key with an sk- style prefix",
     ),
     PrivacyPattern(
         "stripe-style-key",
-        re.compile(r"(?<![A-Za-z0-9_])" + "[sr]" + "k_" + r"(?:live|test)_[A-Za-z0-9]{10,}"),
+        re.compile(r"(?<![A-Za-z0-9_])" + "[sr]" + "k_" + r"(?:live|test)_[A-Za-z0-9]{10}"),
         "live or test secret key with an sk_live_ / sk_test_ style prefix",
     ),
     PrivacyPattern(
@@ -576,12 +633,12 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
     ),
     PrivacyPattern(
         "slack-token",
-        re.compile(r"\b" + "xo" + r"x[abposr]-[A-Za-z0-9-]{10,}"),
+        re.compile(r"\b" + "xo" + r"x[abposr]-[A-Za-z0-9-]{10}"),
         "Slack token",
     ),
     PrivacyPattern(
         "bearer-token",
-        re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
+        re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{20}", re.IGNORECASE),
         "bearer token",
     ),
     PrivacyPattern(
@@ -595,6 +652,9 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
 )
 
 
+_EMPHASIS_EDGE_RE = re.compile(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])")
+
+
 def scan_privacy(text: str) -> list[tuple[int, str]]:
     """Return sorted, unique (line, pattern_name) hits; lines are 1-based.
 
@@ -605,8 +665,14 @@ def scan_privacy(text: str) -> list[tuple[int, str]]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     hits = set()
     for ln, line in enumerate(text.split("\n"), 1):
+        # Markdown emphasis (_x_, __x__) would defeat patterns that end at a word
+        # boundary, so also scan the line with edge underscores blanked. Inner
+        # underscores (DB_PASSWORD, sk_live_) stay.
+        variants = [line]
+        if "_" in line:
+            variants.append(_EMPHASIS_EDGE_RE.sub(" ", line))
         for pattern in PRIVACY_PATTERNS:
-            if pattern.regex.search(line):
+            if any(pattern.regex.search(v) for v in variants):
                 hits.add((ln, pattern.name))
     return sorted(hits)
 
@@ -681,10 +747,19 @@ def _key_lines(lines: list[str]) -> dict[str, int]:
 
 
 def _schema_findings(path: str, errors: list[str], key_lines: dict, rule: str) -> list[Finding]:
+    """Map "$.key..." errors to the key's line and "$: unexpected property #n" to the
+    line of the n-th top-level key."""
     out = []
+    ordered = list(key_lines.values())
     for error in errors:
+        line = 1
         m = re.match(r"^\$\.([A-Za-z_][A-Za-z0-9_-]*)", error)
-        out.append(Finding(path, key_lines.get(m.group(1), 1) if m else 1, rule, error))
+        extra = re.match(r"^\$: unexpected property #([0-9]+)$", error)
+        if m:
+            line = key_lines.get(m.group(1), 1)
+        elif extra and int(extra.group(1)) <= len(ordered):
+            line = ordered[int(extra.group(1)) - 1]
+        out.append(Finding(path, line, rule, error))
     return out
 
 
@@ -771,6 +846,39 @@ def _privacy_findings(path: str, text: str, hits=None) -> list[Finding]:
     ]
 
 
+def _string_values(value: Any):
+    """Every string inside a decoded frontmatter value (list items and mapping values too)."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _string_values(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _string_values(item)
+
+
+def _frontmatter_privacy_findings(path: str, data: dict, key_lines: dict, fm_end: int,
+                                  raw_hits) -> list[Finding]:
+    """Scan every decoded frontmatter string, so quoting escapes such as \\u0040 cannot
+    hide a secret. Hits are reported at the key's line; a pattern the raw scan already
+    found on that key's lines (the key line and any block list below it) is not repeated."""
+    starts = sorted(key_lines.values())
+    findings = []
+    for key, value in data.items():
+        line = key_lines.get(key, 1)
+        end = next((start - 1 for start in starts if start > line), fm_end)
+        raw = {name for ln, name in raw_hits if line <= ln <= end}
+        decoded = {name for text in _string_values(value) for _, name in scan_privacy(text)}
+        findings += [
+            Finding(path, line, f"privacy-{name}",
+                    f"possible {_PRIVACY_BY_NAME[name].description} in a decoded frontmatter"
+                    " value; never put this in the vault")
+            for name in sorted(decoded - raw)
+        ]
+    return findings
+
+
 def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dict | None, str, int]:
     try:
         data, body, body_line = parse_frontmatter(text)
@@ -803,10 +911,11 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
         ))
     elif not _is_calendar_date(m.group(1)):
         findings.append(Finding(
-            path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
+            path, 1, "invalid-date", "filename date is not a real calendar date"
         ))
 
-    findings += _privacy_findings(path, text)
+    raw_hits = scan_privacy(text)
+    findings += _privacy_findings(path, text, raw_hits)
     for open_line, _, _, _ in _fenced_blocks(lines, any_indent=True):
         findings.append(Finding(
             path,
@@ -819,6 +928,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     if data is None:
         return findings
     key_lines = _key_lines(lines)
+    findings += _frontmatter_privacy_findings(path, data, key_lines, body_line - 2, raw_hits)
     findings += _schema_findings(path, validate_schema(data, schema), key_lines, "intake-schema")
 
     value = data.get("date")
@@ -828,7 +938,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
             path,
             key_lines.get("date", 1),
             "invalid-date",
-            f"date {value} is not a real calendar date",
+            "date is not a real calendar date",
         ))
     if m:
         for key, expected in (
@@ -840,7 +950,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
                     path,
                     key_lines.get(key, 1),
                     "filename-mismatch",
-                    f"{key} {value!r} does not match filename part {expected!r}",
+                    f"{key} does not match the {key} part of the filename",
                 ))
     if not body.strip():
         findings.append(Finding(
@@ -930,7 +1040,7 @@ def _op_path_problems(op_path: str, config: dict | None) -> list[tuple[str, str]
         key = norm.casefold()
         denied = [d for d in config.get("deny", []) if _path_under(key, d)]
         if denied:
-            problems.append(("op-denied", f"targets denied path {denied[0]!r}"))
+            problems.append(("op-denied", "targets a path on the deny list"))
         roots = config.get("writable_roots", [])
         if any(r.endswith("/") and key == r.casefold().rstrip("/") for r in roots):
             problems.append(
@@ -1039,7 +1149,7 @@ def _check_claims(path: str, heading_line: int, content: list[str]) -> list[Find
                 path,
                 ln,
                 "claims-table",
-                f"verification {cells[1]!r} must be one of {', '.join(VERIFICATION_LEVELS)}",
+                f"verification must be one of {', '.join(VERIFICATION_LEVELS)}",
             ))
         empty = [col for col, cell in zip(CLAIMS_COLUMNS, cells, strict=True) if not cell]
         required = [col for col in empty if col in REQUIRED_CLAIM_CELLS]
@@ -1102,7 +1212,7 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
             path,
             open_line + e.lineno,
             "operations-json",
-            f"invalid JSON: {e.msg} (column {e.colno})",
+            f"invalid JSON ({type(e).__name__}) at column {e.colno}",
         ))
         return findings
     except (ValueError, RecursionError) as e:
@@ -1124,7 +1234,7 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
                 problems.append(("op-symlink", msg))
         for rule, msg in problems:
             findings.append(Finding(
-                path, open_line, rule, f"operations[{i}].path {op['path']!r} {msg}"
+                path, open_line, rule, f"operations[{i}].path {msg}"
             ))
     return findings
 
@@ -1144,7 +1254,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
         ))
     elif not _is_calendar_date(m.group(1)):
         findings.append(Finding(
-            path, 1, "invalid-date", f"filename date {m.group(1)} is not a real calendar date"
+            path, 1, "invalid-date", "filename date is not a real calendar date"
         ))
     raw_hits = scan_privacy(text)
     findings += _privacy_findings(path, text, raw_hits)
@@ -1153,6 +1263,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
     if data is None:
         return findings
     key_lines = _key_lines(lines)
+    findings += _frontmatter_privacy_findings(path, data, key_lines, body_line - 2, raw_hits)
     findings += _schema_findings(path, validate_schema(data, schema), key_lines, "proposal-schema")
 
     created = data.get("created_at")
@@ -1161,14 +1272,14 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
             path,
             key_lines.get("created_at", 1),
             "invalid-datetime",
-            f"created_at {created!r} is not a real ISO 8601 date-time with offset",
+            "created_at is not a real ISO 8601 date-time with offset",
         ))
     if m and isinstance(data.get("proposal_id"), str) and data["proposal_id"] != m.group(2):
         findings.append(Finding(
             path,
             key_lines.get("proposal_id", 1),
             "filename-mismatch",
-            f"proposal_id {data['proposal_id']!r} does not match filename part {m.group(2)!r}",
+            "proposal_id does not match the proposal_id part of the filename",
         ))
 
     events = data.get("source_events")
@@ -1211,22 +1322,22 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
                 path,
                 events_line,
                 "symlink",
-                f"source_events[{i}].intake_path {intake_path!r} is a symlink; not followed",
+                f"source_events[{i}].intake_path is a symlink; not followed",
             ))
         elif state != "file":
             findings.append(Finding(
                 path,
                 events_line,
                 "source-event-missing",
-                f"source_events[{i}].intake_path {intake_path!r} not found in vault",
+                f"source_events[{i}].intake_path not found in vault",
                 "warning",
             ))
 
     body_lines = body.split("\n")
     sections, duplicates = _sections(body_lines, body_line)
-    for ln, title in duplicates:
+    for ln, _ in duplicates:
         findings.append(Finding(
-            path, ln, "duplicate-section", f"section '## {title}' appears more than once"
+            path, ln, "duplicate-section", "a '## ' section with this title appears again"
         ))
     for title in ("Claims & Provenance", "Operations"):
         if title not in sections:
@@ -1342,7 +1453,8 @@ def load_config(root) -> tuple[dict | None, list[Finding]]:
         config = json.loads((Path(root) / CONFIG_PATH).read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         return _fail_closed(), [Finding(
-            CONFIG_PATH, e.lineno, "config-json", f"invalid JSON: {e.msg} (column {e.colno})"
+            CONFIG_PATH, e.lineno, "config-json",
+            f"invalid JSON ({type(e).__name__}) at column {e.colno}"
         )]
     except (OSError, ValueError, RecursionError) as e:  # ValueError covers UnicodeDecodeError
         return _fail_closed(), [Finding(
@@ -1441,11 +1553,12 @@ def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
         if is_code:
             continue
         line = _mask_inline_code(line)
-        for link in _WIKI_LINK_RE.finditer(line):
+        for index, link in enumerate(_WIKI_LINK_RE.finditer(line), 1):
             target = link.group(1).split("|", 1)[0].split("#", 1)[0].strip().rstrip("\\").strip()
             if target and target not in files and target + ".md" not in files:
                 findings.append(Finding(
-                    rel, ln, "broken-link", f"[[{link.group(1)}]] does not resolve to a vault file"
+                    rel, ln, "broken-link",
+                    f"wiki link #{index} on this line does not resolve to a vault file"
                 ))
     return findings
 
@@ -1462,7 +1575,7 @@ def _note_findings(rel: str, data: dict, key_lines: dict, folder: str) -> list[F
         ))
     if data.get("category") is not None and data["category"] != folder:
         findings.append(Finding(rel, key_lines.get("category", 1), "note-category",
-                                f"category {data['category']!r} must match folder {folder!r}"))
+                                f"category must match the folder name ({folder})"))
     return findings
 
 
@@ -1585,12 +1698,31 @@ def validate_single_file(path) -> list[Finding]:
             str(path), text, load_schema("proposal"), config, root
         )
     raise UsageError(
-        f"{path}: only intake notes and proposals can be validated alone; "
+        f"{safe_text(str(path))}: only intake notes and proposals can be validated alone; "
         "pass the vault folder instead"
     )
 
 
+def _emit(text: str, stream) -> None:
+    """Write one line; characters the stream cannot encode are backslash-escaped."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    stream.write(text.encode(encoding, "backslashreplace").decode(encoding) + "\n")
+
+
 def main(argv=None) -> int:
+    """Run the CLI. Never raises and never prints a traceback: anything unexpected
+    becomes a short "internal error" line naming only the exception class (exit 2)."""
+    try:
+        return _main(argv)
+    except Exception as e:  # noqa: BLE001 - report, never traceback
+        try:
+            _emit(f"brain_validate: internal error ({type(e).__name__})", sys.stderr)
+        except Exception:  # noqa: BLE001 - stderr itself is unusable
+            pass
+        return 2
+
+
+def _main(argv) -> int:
     parser = argparse.ArgumentParser(
         prog="brain_validate.py",
         description="Validate a shared-brain vault, examples folder, intake note or proposal.",
@@ -1614,12 +1746,9 @@ def main(argv=None) -> int:
         elif target.is_file():
             findings = validate_single_file(target)
         else:
-            raise UsageError(f"no such file or directory: {args.path}")
+            raise UsageError(f"no such file or directory: {safe_text(args.path)}")
     except UsageError as e:
-        print(f"brain_validate: {e}", file=sys.stderr)
-        return 2
-    except Exception as e:  # noqa: BLE001 - report, never traceback
-        print(f"brain_validate: internal error: {e!r}", file=sys.stderr)
+        _emit(f"brain_validate: {e}", sys.stderr)
         return 2
 
     if args.strict:
@@ -1628,14 +1757,18 @@ def main(argv=None) -> int:
     errors = sum(1 for f in findings if f.severity == "error")
     warnings = len(findings) - errors
     if args.format == "json":
-        print(json.dumps({"ok": errors == 0, "errors": errors, "warnings": warnings,
-                          "findings": [f.to_dict() for f in findings]}, indent=2, sort_keys=True))
+        _emit(json.dumps({"ok": errors == 0, "errors": errors, "warnings": warnings,
+                          "findings": [f.to_dict() for f in findings]}, indent=2, sort_keys=True),
+              sys.stdout)
     else:
         for f in findings:
-            print(f.format())
-        print(f"{errors} error(s), {warnings} warning(s)", file=sys.stderr)
+            _emit(f.format(), sys.stdout)
+        _emit(f"{errors} error(s), {warnings} warning(s)", sys.stderr)
     return 1 if errors else 0
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):  # argparse messages can echo odd bytes too
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="backslashreplace")
     sys.exit(main())
