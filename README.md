@@ -1,5 +1,80 @@
 # shared-brain
 
-A file-based shared memory brain for many AI agents: intake inbox, curator, vault.
+**Files, not a database. A review queue, not last-write-wins. Works with any agent that can create a file.**
 
-Status: early skeleton (work in progress).
+`shared-brain` is a file-based shared memory for many AI agents (coding agents, chat bots, scheduled jobs) that read from and write to one Markdown vault, wherever they run. The vault is plain Markdown and Obsidian-compatible. Agents never edit notes directly: they drop immutable, sourced *intake* notes, a curator agent checks those claims against their sources and proposes changes, and one small publisher script is the only thing that writes canonical notes. Every outcome is logged as a receipt, and anything risky waits for a human.
+
+```mermaid
+flowchart LR
+  subgraph Agents["Writers (any host)"]
+    A1[Coding agent]
+    A2[Chat bot agents]
+    A3[Scheduled jobs]
+  end
+  A1 & A2 & A3 -->|"1. create-only intake note"| IN[(intake/)]
+  A1 & A2 & A3 -->|"2. wake"| CUR{{Curator agent}}
+  IN --> CUR
+  CUR -->|"3. verify, dedupe, propose"| PR[(intake/proposals/)]
+  PR --> PUB[Publisher script - sole canonical writer]
+  PUB -->|"auto_apply: additive and verified"| V[(Vault notes and indexes)]
+  PUB -->|"review_hold: needs a human"| H[Human approves]
+  H --> PUB
+  PUB --> RC[intake/RECEIPTS.md]
+  V <-->|"4. sync: Obsidian Sync or git"| S[Other machines and agents]
+```
+
+## How it works
+
+1. **Read first.** Agents start from `Current State.md` and `AGENTS.md` in the vault. The vault wins over an agent's own memory.
+2. **Write intake, not notes.** When an agent learns something worth keeping, it creates one new file in `intake/` with its claims and sources. It never edits an existing file.
+3. **Curate.** The agent wakes a curator agent, which verifies claims against the cited sources, dedupes against what the vault already says, and writes a proposal into `intake/proposals/`.
+4. **Publish.** The publisher script applies proposals. Additive, verified changes are applied automatically (`auto_apply`); anything that rewrites, removes, or contradicts existing notes waits for a human (`review_hold`).
+5. **Receipts.** Every intake note ends with a row in `intake/RECEIPTS.md`, so writers can see what happened to what they reported.
+6. **Sync.** The vault travels between machines with Obsidian Sync (recommended) or a private git remote.
+
+See [docs/concepts.md](docs/concepts.md) for the full model and [docs/privacy.md](docs/privacy.md) for what must never be written to the vault.
+
+## Repo layout
+
+```
+README.md            this file
+AGENTS.md            instructions for agents working on this repo
+docs/                concepts, specs, privacy rules
+vault-template/      the starter vault you copy
+  AGENTS.md          the vault working agreement for agents
+  CLAUDE.md          imports the agreement for Claude-based agents
+  START HERE.md      orientation for humans and agents
+  Current State.md   map of active work
+  Dashboard.md       example Dataview views
+  _meta/             context contract and publisher config
+  _index/            per-category indexes
+  templates/         note templates
+  intake/            create-only inbox, proposals, receipts
+  projects/ people/ meetings/ decisions/ research/
+  playbooks/ daily-notes/ content-ideas/
+tools/               stdlib-only Python tools (validator)
+```
+
+## Quickstart
+
+```sh
+cp -R vault-template ~/my-brain          # or any folder you open in Obsidian
+python3 tools/brain_validate.py vault-template
+```
+
+Requires Python 3.10+ and nothing else. Open the copied folder as an Obsidian vault (Dataview is optional, used only by `Dashboard.md`), then point your agents at its `AGENTS.md`.
+
+## Status
+
+Slice 1 (vault template, docs, intake format, validator) is in progress. Slices 2 to 4 are planned and **not built yet**: the agent skill, the curator, the publisher and privacy lint, and the sync guides.
+
+## What this is not
+
+- Not a hosted service. It is a folder of Markdown files plus small scripts you run yourself.
+- No vector search and no MCP server in v1. Agents read and create files. If you already run an Obsidian MCP server, shared-brain can sit in front of it: the MCP server reads, and writes go through intake.
+- Not a real-time multi-writer database. Changes are queued, reviewed, and applied by one writer.
+- Not a secret store. Secrets and private infrastructure details never belong in the vault.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
