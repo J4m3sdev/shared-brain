@@ -63,7 +63,9 @@ class IntakeTests(unittest.TestCase):
 
     def test_empty_body(self):
         head = VALID.split("# Acme")[0]
-        self.assertEqual(rules(head + "  \n"), {"empty-body"})
+        for body in ("  \n", " \ufeff\n", "\u200b\u2060", "\ufeff\ufeff"):
+            with self.subTest(body=body):
+                self.assertEqual(rules(head + body), {"empty-body"})
 
     def test_privacy(self):
         address = ".".join(["10", "0", "0", "5"])

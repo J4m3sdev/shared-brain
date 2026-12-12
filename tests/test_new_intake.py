@@ -204,6 +204,7 @@ class RefusalTests(Base):
         body_file = Path(self.base, "empty.md")
         body_file.write_bytes(b"")
         for args in ({"body": ""}, {"body": " \n\u00a0"}, {"body": "\ufeff\n"},
+                     {"body": " \ufeff\n"}, {"body": "\u200b\u2060"},
                      {"body-file": str(body_file)}):
             with self.subTest(args=args):
                 self.assert_refused(self.args(title="Acme", **args), "[empty-body]")

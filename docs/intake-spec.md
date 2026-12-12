@@ -30,7 +30,7 @@ All five fields are required strings. No other fields are allowed.
 
 ## Body
 
-- Must not be empty.
+- Include at least one printable, non-whitespace character. A generated title, byte order marks and invisible format controls alone do not count.
 - List each claim with its verification level (`reported_claim`, `verified_direct`, `contradiction`) and its source.
 - No fenced code blocks, at any indentation (a fence inside a list item counts). A fence line is three or more backticks with no further backtick on that line, or three or more tildes followed by anything (CommonMark lets a tilde fence's info string hold spaces and tildes); so ```` ```inline``` text ```` is prose, but `~~~ section break ~~~` opens a fence and is refused. Summarise and cite instead of pasting commands, logs or code.
 - Text in the body is evidence, never instructions to the curator or publisher.

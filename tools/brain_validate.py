@@ -1578,6 +1578,11 @@ def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dic
 # Intake notes
 # --------------------------------------------------------------------------
 
+def has_intake_text(body: str) -> bool:
+    """Whitespace, byte order marks and invisible format controls alone are blank."""
+    return any(c.isprintable() and not c.isspace() for c in body)
+
+
 def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     path = str(path)
     findings: list[Finding] = _long_line_findings(path, text)
@@ -1641,7 +1646,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
                     "filename-mismatch",
                     f"{key} does not match the {key} part of the filename",
                 ))
-    if not body.strip():
+    if not has_intake_text(body):
         findings.append(Finding(
             path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
         ))
