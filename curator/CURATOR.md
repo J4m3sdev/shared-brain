@@ -156,3 +156,7 @@ is its commit marker; never edit it yourself.
   or the heading is not in the target exactly once). Its events count as new (step 1):
   re-read the current bytes and write a new proposal, unless the events were already
   applied.
+  A proposal that was `held` before it was rejected keeps its source events held: a new
+  proposal for them is `held` (`hold-overlaps-held`) until a human approves it. A receipt
+  with status `rejected` and `rejected-by-human` is a human's decision against that
+  change: do not propose it again for those events.
