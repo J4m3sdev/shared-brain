@@ -2780,20 +2780,32 @@ def _code_lines(lines: list[str]) -> list[bool]:
     return flags
 
 
-_EXCLUDED_LINK_DIRS = {"intake", "raw", "templates", "_setup", "output", "drafts"}
+EXCLUDED_DIRS = frozenset({
+    "intake", "raw", "templates", "_setup", "_meta", "output", "drafts",
+    "maintenance", "history", "archive",
+})
 _PRIVACY_STEP = "Run brain_lint_privacy.py separately for privacy findings."
 
 
+def excluded_directory(part: str) -> bool:
+    """Shared boundary for local retrieval and the existing-vault profile."""
+    name = unicodedata.normalize("NFKC", part).casefold().strip()
+    return name.startswith((".", "_")) or name in EXCLUDED_DIRS
+
+
 def _excluded(rel: str) -> bool:
-    return any(part.startswith(".") or part.casefold() in _EXCLUDED_LINK_DIRS
-               for part in rel.split("/")[:-1])
+    # Generated top-level indexes remain navigable by path, never by basename.
+    parts = rel.split("/")[:-1]
+    if parts and parts[0] == "_index":
+        parts = parts[1:]
+    return any(excluded_directory(part) for part in parts)
 
 
 class _ExistingLinks:
     """Read-only file lookup, independent of the publisher's path and schema checks.
 
-    Index qualified paths and bare names separately. Supporting evidence and indexes
-    may be cited by path but never compete with project notes for a bare name.
+    Index qualified paths and bare names separately. Excluded directories never
+    compete with canonical files, even if the referenced file exists.
     """
 
     def __init__(self, files: list[str]):
@@ -2810,7 +2822,7 @@ class _ExistingLinks:
                 continue
             for key in (path, path[:-3]) if path.casefold().endswith(".md") else (path,):
                 self.paths.setdefault(key.casefold(), []).append(key)
-                if "/" in path and not path.startswith(("_meta/", "_index/")):
+                if "/" in path and not path.startswith("_index/"):
                     self.names.setdefault(posixpath.basename(key).casefold(), []).append(key)
 
     def check(self, rel: str, ln: int, index: int, target: str) -> list[Finding]:
@@ -2965,7 +2977,7 @@ def _existing_vault(root: VaultRoot) -> list[Finding]:
     findings = list(walk.findings)
     findings.extend(symlink_finding(path, False) for path in walk.links)
     for rel in walk.files:
-        if _excluded(rel) or rel.startswith("_meta/") or not rel.endswith(".md"):
+        if _excluded(rel) or not rel.endswith(".md"):
             continue
         try:
             findings += _check_vault_file(root, rel, links, None, {}, False)

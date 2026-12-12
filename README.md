@@ -134,12 +134,12 @@ Intentionally not built: nothing runs the curator or the publisher automatically
 - Not a real-time multi-writer database. Changes are queued, reviewed, and applied by one writer.
 - Not a secret store. Secrets and private infrastructure details never belong in the vault.
 
+## Local retrieval
+
+See [Query an existing vault](docs/query.md) for the optional navigation profile, separate privacy checks and scoped local lookup.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
 
 The copyright holder named in LICENSE is the owner's public GitHub handle, and it appears there and in repository references (such as links to this repo or its commits) on purpose, as attribution.
-
-## Local retrieval
-
-See [Query an existing vault](docs/query.md) for the optional navigation profile, separate privacy checks and scoped local lookup.

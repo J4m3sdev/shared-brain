@@ -12,7 +12,9 @@ proposal compatibility and publisher configuration. It tries vault paths, relati
 paths and unique filenames. It normalizes Unicode and reports case differences,
 ambiguous targets and excluded references separately. It checks file targets only.
 Use the actual file path for a wiki link and put any display label after the pipe.
-The default validator still enforces the original publishing contract. Both profiles
+Links into excluded directories such as `_meta/` produce an `excluded-link` warning
+even when a target is absent. Generated top-level indexes remain navigable by
+qualified path. The default validator still enforces the original publishing contract. Both profiles
 promote warnings to errors under `--strict`.
 
 Privacy is a separate check. Passing an explicit path includes eligible untracked
@@ -40,14 +42,18 @@ Pass only the lookup text from the bot. A user who can run arbitrary code as the
 same OS account could read the source files directly. Isolate untrusted readers
 with OS permissions or a trusted service. Keep different scopes in separate stores.
 
-Only Markdown in the eight canonical categories is eligible. Hidden, maintenance,
-raw, intake, history and template paths are blocked, including nested paths.
+Only Markdown in the eight canonical categories is eligible. Both tools exclude
+hidden and underscore directories, intake, raw, templates, drafts, output, archive,
+maintenance and history at any depth, with the navigation exception above.
 Symlinks and multiply linked files are refused. Use a POSIX host with descriptor
 relative access. Unsupported hosts fail closed. Files need a category matching the
 top-level folder, a type and a title. Optional aliases use a YAML list, for example
 `aliases: ["Studio Alpha"]`. Keep the optional summary short, public within its zone
 and free of addresses, credentials and embedded links. Every projected field and
 path is screened before writing. Invalid or flagged input blocks the whole rebuild.
+Titles, aliases, filenames and lookup terms can use bare dotted product or domain
+names. URL schemes, explicit links, contact details and private addresses are still
+screened. Use plain prose without domain names in summaries.
 
 ## Rebuild and look up
 
@@ -62,6 +68,23 @@ The launcher can request a rebuild after a successful publication. This is a
 separate local command. No publisher or daemon is changed. Rebuild creates a
 private temporary file and atomically replaces the JSON index. It does not write
 to the vault. A failed rebuild leaves the prior index in place.
+
+### Diagnose a blocked rebuild locally
+
+```sh
+python3 tools/brain_query.py --vault "$VAULT" --zone studio --rebuild --diagnose
+```
+
+This is a real rebuild. Use this option only in an operator-controlled terminal.
+On a blocked rebuild, stdout remains the normal failure result. Stderr gets one
+JSON object with only the first blocking note’s authorized relative `path` and
+a fixed `reason_code`, such as `INVALID_FRONTMATTER`, `INVALID_DATE`, `LINK` or
+`PRIVATE_METADATA`. A failure before a safe path is available uses a null path.
+No field values, note excerpts or exception messages are included. Keep paths
+local and never forward stderr to a bot. Diagnostics cannot accompany a search
+term. Without the flag no diagnostic is emitted.
+
+### Lookup behavior
 
 An exact path wins, then title, alias and unique stem. Matching folds case and
 normalizes Unicode and whitespace. A path query only matches an authorized path.

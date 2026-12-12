@@ -86,7 +86,7 @@ class ExistingVaultTests(unittest.TestCase):
         self.put("_meta/notes/plan.md", "[[ignore]]")
         self.put("Nav.md", "[[plan]] [[only]] [[raw/only]] [[intake/plan]] "
                  "[[other]] [[_meta/notes/plan]]")
-        self.assertEqual([f.rule for f in self.check_vault()], ["excluded-link"] * 4)
+        self.assertEqual([f.rule for f in self.check_vault()], ["excluded-link"] * 5)
 
     def test_missing_link_does_not_echo_target(self):
         self.put("Nav.md", "[[withheld detail#heading|label]]")
@@ -111,3 +111,20 @@ class ExistingVaultTests(unittest.TestCase):
         except OSError:
             self.skipTest("symlinks unavailable")
         self.assertEqual({f.rule for f in self.check_vault()}, {"symlink", "broken-link"})
+
+    def test_meta_links_present_missing_and_relative_are_excluded(self):
+        self.put("_meta/source.md", "[[missing]]")
+        self.put("projects/a.md", "[[_meta/source]] [[../_meta/absent#Part]] [[_META/other]]")
+        self.put("Nav.md", "[[_meta/not-present]] [[projects/absent]]")
+        findings = self.check_vault()
+        self.assertEqual([f.rule for f in findings if f.severity == "error"], ["broken-link"])
+        self.assertEqual([f.rule for f in findings if f.severity == "warning"],
+                         ["excluded-link"] * 4)
+
+    def test_excluded_directories_are_outside_navigation_even_when_nested(self):
+        for directory in bv.EXCLUDED_DIRS:
+            self.put(f"projects/{directory}/only.md", "[[ignored]]")
+        links = " ".join(f"[[projects/{part}/only]]" for part in bv.EXCLUDED_DIRS)
+        self.put("Nav.md", links)
+        self.assertEqual([f.rule for f in self.check_vault()],
+                         ["excluded-link"] * len(bv.EXCLUDED_DIRS))

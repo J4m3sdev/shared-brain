@@ -18,40 +18,54 @@ import brain_validate as bv
 
 INDEX = "query-index.json"
 POLICY = "access.json"
-EXCLUDE = {"intake", "raw", "templates", "maintenance", "history", "output", "archive"}
 PUBLIC = ("path", "title", "summary", "status", "verification_state", "evidence_as_of")
 LIMIT = 8 * 1024 * 1024
 PHONE = re.compile(r"(?<!\w)\+?(?:\d[ .()-]*){10,15}(?!\w)")
-LINK = re.compile(r"@|://|\[\[|\]\]|\b[\w-]+\.[a-zA-Z]{2,}\b")
+# A bare dotted label can be a product name. A scheme, network path, link
+# markup, port or route is still a link, including in titles and aliases.
+DOTTED = re.compile(r"\b[\w-]+\.[a-z]{2,}\b")
+LINK = re.compile(
+    r"@|//|\[\[|\]\]|\]\s*\(|\bwww\.|\b(?:https?|ftp|file|mailto|tel|data|javascript):"
+    r"|\b[\w-]+\.[a-z]{2,}(?:[/#?]|:\d)"
+)
 
 
 class Refusal(Exception):
-    """Only fixed reason codes reach the caller."""
+    """A fixed result and reason, never free-form parser or OS messages."""
+
+    def __init__(self, code="BLOCKED", reason="ACCESS_DENIED"):
+        super().__init__(code)
+        self.reason_code = reason
+        self.path = None
 
 
-def ensure(condition, code="BLOCKED"):
+def ensure(condition, code="BLOCKED", *, reason="ACCESS_DENIED"):
     if not condition:
-        raise Refusal(code)
+        raise Refusal(code, reason)
 
 
 def key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def safe(value: str) -> str:
-    ensure(isinstance(value, str) and 0 < len(value) <= 512 and value.isprintable())
+def safe(value: str, *, name=False) -> str:
+    ensure(isinstance(value, str) and 0 < len(value) <= 512 and value.isprintable(),
+           reason="INVALID_TEXT")
     norm = key(value)
-    ensure(norm and not bv.private_name(value) and not bv.private_name(norm))
-    ensure(not PHONE.search(norm) and not LINK.search(norm.removesuffix(".md")))
+    ensure(norm and not bv.private_name(value) and not bv.private_name(norm),
+           reason="PRIVATE_METADATA")
+    ensure(not PHONE.search(norm), reason="PRIVATE_METADATA")
+    ensure(not LINK.search(norm), reason="LINK")
+    ensure(name or not DOTTED.search(norm.removesuffix(".md")), reason="LINK")
     return value
 
 
 def canonical(path: str) -> str:
-    safe(path)
+    safe(path, name=True)
     parts = path.split("/")
     ensure(len(parts) >= 2 and parts[0] in bv.CANONICAL_FOLDERS)
     ensure(path.endswith(".md") and "\\" not in path and ":" not in path)
-    ensure(all(p and not p.startswith((".", "_")) and key(p) not in EXCLUDE for p in parts))
+    ensure(all(p and not bv.excluded_directory(p) for p in parts))
     return path
 
 
@@ -88,21 +102,40 @@ def context(vault, zone):
 
 
 def project(path, raw):
-    data, _, _ = bv.parse_frontmatter(raw.decode("utf-8"))
-    ensure(data and data.get("category") == path.split("/")[0])
+    try:
+        data, _, _ = bv.parse_frontmatter(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise Refusal(reason="INVALID_FRONTMATTER") from exc
+    ensure(data, reason="INVALID_FRONTMATTER")
+    ensure(data.get("category") == path.split("/")[0], reason="CATEGORY_MISMATCH")
     kind = key(safe(data.get("type")))
-    ensure(kind not in ("redirect", "template", "index", "proposal", "intake", "draft"))
-    ensure(data.get("title"))
+    ensure(kind not in ("redirect", "template", "index", "proposal", "intake", "draft"),
+           reason="EXCLUDED_TYPE")
+    ensure(data.get("title"), reason="MISSING_TITLE")
     record = {"path": path}
     for field in PUBLIC[1:]:
         value = data.get(field)
-        record[field] = safe(value) if value is not None else None
+        record[field] = safe(value, name=field == "title") if value is not None else None
     aliases = data.get("aliases", [])
-    ensure(isinstance(aliases, list) and len(aliases) <= 64)
-    record["aliases"] = [safe(alias) for alias in aliases]
+    ensure(isinstance(aliases, list) and len(aliases) <= 64, reason="INVALID_ALIASES")
+    record["aliases"] = [safe(alias, name=True) for alias in aliases]
     if record["evidence_as_of"]:
-        ensure(bv._is_calendar_date(record["evidence_as_of"]))
+        ensure(bv._is_calendar_date(record["evidence_as_of"]), reason="INVALID_DATE")
     return record
+
+
+def read_source(path, vault):
+    try:
+        fd = bv._open_nofollow(path, vault)
+        with os.fdopen(fd, "rb") as stream:
+            ensure(os.fstat(fd).st_nlink == 1, reason="UNSAFE_FILE")
+            raw = stream.read(bv.MAX_FILE_BYTES + 1)
+            ensure(len(raw) <= bv.MAX_FILE_BYTES, reason="FILE_TOO_LARGE")
+            return raw
+    except FileNotFoundError as exc:
+        raise Refusal("STALE") from exc
+    except (OSError, bv._NotRegular) as exc:
+        raise Refusal(reason="UNREADABLE_FILE") from exc
 
 
 def build(root, paths, scope, cached=None):
@@ -113,18 +146,14 @@ def build(root, paths, scope, cached=None):
     with bv.VaultRoot(str(root)) as vault:
         for path in paths:
             try:
-                fd = bv._open_nofollow(path, vault)
-            except FileNotFoundError as exc:
-                raise Refusal("STALE") from exc
-            except bv._NotRegular as exc:
-                raise Refusal("BLOCKED") from exc
-            with os.fdopen(fd, "rb") as stream:
-                ensure(os.fstat(fd).st_nlink == 1)
-                raw = stream.read(bv.MAX_FILE_BYTES + 1)
-                ensure(len(raw) <= bv.MAX_FILE_BYTES)
-            fingerprint.update(hashlib.sha256(raw).digest())
-            if cached is None:
-                rows.append(project(path, raw))
+                raw = read_source(path, vault)
+                fingerprint.update(hashlib.sha256(raw).digest())
+                if cached is None:
+                    rows.append(project(path, raw))
+            except Refusal as exc:
+                # Only paths already authorized and screened by context() reach here.
+                exc.path = path
+                raise
     fingerprint.update(json.dumps(rows, sort_keys=True).encode())
     return {"version": 1, "revision": fingerprint.hexdigest(), "records": rows}
 
@@ -144,7 +173,7 @@ def replace_index(store, data):
 
 
 def resolve(rows, query, max_age):
-    needle = key(safe(query))
+    needle = key(safe(query, name=True))
     ensure(not needle.startswith(("/", "~")) and "\\" not in needle)
     ensure(all(p and not p.startswith((".", "_")) for p in needle.split("/")))
     if "/" in needle:
@@ -171,8 +200,9 @@ def resolve(rows, query, max_age):
     return {"result": "FOUND", **{k: hit[k] for k in PUBLIC}}
 
 
-def query(vault, zone, term=None, *, rebuild=False, max_age=None):
+def query(vault, zone, term=None, *, rebuild=False, max_age=None, diagnose=False):
     try:
+        ensure(not diagnose or (rebuild and term is None))
         ensure(max_age is None or (type(max_age) is int and max_age >= 0))
         store, root, paths, scope = context(vault, zone)
         if rebuild:
@@ -193,14 +223,21 @@ def query(vault, zone, term=None, *, rebuild=False, max_age=None):
         ensure(isinstance(rows, list) and len(rows) == len(paths))
         for row, path in zip(rows, paths, strict=True):
             ensure(row["path"] == path and isinstance(row["aliases"], list))
-            for value in [row[k] for k in PUBLIC] + row["aliases"]:
-                if value is not None:
-                    safe(value)
+            for field in PUBLIC:
+                if row[field] is not None:
+                    safe(row[field], name=field in ("path", "title"))
+            for alias in row["aliases"]:
+                safe(alias, name=True)
         return resolve(rows, term, max_age)
     except Refusal as exc:
-        return {"result": exc.args[0]}
+        if exc.args[0] != "BLOCKED":
+            return {"result": exc.args[0]}
+        path, reason = exc.path, exc.reason_code
     except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError):
-        return {"result": "BLOCKED"}
+        path, reason = None, "STORE_OR_POLICY_ERROR"
+    if diagnose and rebuild and term is None:
+        print(json.dumps({"path": path, "reason_code": reason}), file=sys.stderr)
+    return {"result": "BLOCKED"}
 
 
 class Parser(argparse.ArgumentParser):
@@ -213,13 +250,17 @@ def main(argv=None):
     parser.add_argument("--vault", required=True)
     parser.add_argument("--zone", required=True)
     parser.add_argument("--rebuild", action="store_true")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Local rebuild only. Report a safe path and reason code on stderr.")
     parser.add_argument("--max-age-days", type=int)
     parser.add_argument("term", nargs="?")
     args = parser.parse_args(argv)
+    if args.diagnose and (not args.rebuild or args.term is not None):
+        parser.error("diagnostics require a standalone rebuild")
     if not args.rebuild and not args.term:
         parser.error("a lookup term is required")
     reply = query(args.vault, args.zone, args.term, rebuild=args.rebuild,
-                  max_age=args.max_age_days)
+                  max_age=args.max_age_days, diagnose=args.diagnose)
     print(json.dumps(reply, ensure_ascii=False, sort_keys=True))
     return 0 if reply["result"] in ("FOUND", "INDEXED") else 1
 

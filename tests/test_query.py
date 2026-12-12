@@ -114,8 +114,7 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(self.ask(rebuild=True), {"result": "BLOCKED"})
 
     def test_excluded_directories_even_if_policy_lists_them(self):
-        for directory in ("raw", "Intake", "_meta", "templates", "maintenance",
-                          "history", "output", "archive", ".hidden"):
+        for directory in sorted(bq.bv.EXCLUDED_DIRS | {"Intake", ".hidden", "_private"}):
             for base in ("", "projects/nested/"):
                 with self.subTest(directory=directory, base=base):
                     path = base + directory + "/other.md"
@@ -220,3 +219,75 @@ class QueryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BRAIN_QUERY_HOME": ""}):
             self.assertEqual(self.ask(rebuild=True), {"result": "BLOCKED"})
         self.assertFalse(self.index.exists())
+
+    def test_dotted_tech_names_round_trip_as_names_and_paths(self):
+        runtime = ".".join(("Node", "js"))
+        product = ".".join(("x", "ai"))
+        path = f"projects/{product}.md"
+        self.note(path, f"{runtime} guide for {product}", product, summary="Release notes")
+        self.note(SECOND, runtime, ".".join(("Acme", "app", "js")))
+        self.grant(path, SECOND)
+        self.build()
+        for term in (path, product, f"{runtime} guide for {product}"):
+            self.assertEqual(self.ask(term)["path"], path)
+        self.assertEqual(self.ask(runtime.upper())["path"], SECOND)
+        self.assertEqual(self.ask(".".join(("acme", "app", "js")))["path"], SECOND)
+
+    def test_dotted_names_do_not_relax_privacy_or_url_guards(self):
+        domain = ".".join(("example", "test"))
+        for text in ("https" + "://" + domain, "//" + domain, "www." + domain,
+                     domain + "/page", domain + "?q=1", domain + "#part", domain + ":443",
+                     ".".join(("acme", "local")), "Alex" + chr(64) + domain,
+                     ".".join(map(str, (192, 0, 2, 9))), "secret" + "=" + "x" * 12,
+                     "[[private]]", "[label](" + domain + ")"):
+            self.note(FIRST, text, "One")
+            self.assertEqual(self.ask(rebuild=True), {"result": "BLOCKED"})
+            self.note(FIRST, "Acme", text)
+            self.assertEqual(self.ask(rebuild=True), {"result": "BLOCKED"})
+        self.note(FIRST, "Acme", "One", summary=domain)
+        self.assertEqual(self.ask(rebuild=True), {"result": "BLOCKED"})
+        self.assertFalse(self.index.exists())
+
+    def run_rebuild(self, *extra, zone="studio"):
+        argv = ["--vault", str(self.vault), "--zone", zone, "--rebuild", *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = bq.main(argv)
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_diagnose_only_safe_relative_path_and_code_on_stderr(self):
+        self.build()
+        before = self.index.read_bytes()
+        self.grant(FIRST, SECOND)
+        self.note(SECOND, "Do not echo", "Unpublished", summary="5" * 12)
+        self.assertEqual(self.run_rebuild(), (1, {"result": "BLOCKED"}, ""))
+        code, out, err = self.run_rebuild("--diagnose")
+        self.assertEqual((code, out), (1, {"result": "BLOCKED"}))
+        self.assertEqual(json.loads(err), {"path": SECOND, "reason_code": "PRIVATE_METADATA"})
+        self.assertEqual(self.index.read_bytes(), before)
+        self.note(SECOND, "Other", "Two")
+        self.assertEqual(self.run_rebuild("--diagnose"),
+                         (0, {"result": "INDEXED", "count": 2}, ""))
+
+    def test_diagnose_omits_failed_policy_and_dangerous_paths(self):
+        code, out, err = self.run_rebuild("--diagnose", zone="other")
+        self.assertEqual((code, out), (1, {"result": "BLOCKED"}))
+        self.assertEqual(json.loads(err), {"path": None, "reason_code": "ACCESS_DENIED"})
+        self.grant("projects/" + "9" * 12 + ".md")
+        code, out, err = self.run_rebuild("--diagnose")
+        self.assertEqual((code, out), (1, {"result": "BLOCKED"}))
+        self.assertEqual(json.loads(err), {"path": None, "reason_code": "PRIVATE_METADATA"})
+
+    def test_diagnose_never_shows_parser_details_or_lookup_data(self):
+        (self.vault / FIRST).write_bytes(b"---\nprivate marker: [\n---\nBody marker\n")
+        code, out, err = self.run_rebuild("--diagnose")
+        self.assertEqual((code, out), (1, {"result": "BLOCKED"}))
+        self.assertEqual(json.loads(err), {"path": FIRST, "reason_code": "INVALID_FRONTMATTER"})
+        for extra in ([], ["--rebuild"]):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+                bq.main(["--vault", str(self.vault), "--zone", "studio",
+                         *extra, "--diagnose", "Acme"])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(json.loads(err.getvalue()), {"result": "BLOCKED"})
