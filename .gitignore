@@ -4,3 +4,8 @@ __pycache__/
 .DS_Store
 .obsidian/workspace*
 .brain-privacy-deny.local
+
+# Local query policy and derived data stay outside repositories.
+.brain-query/
+query-index.json
+.query-*

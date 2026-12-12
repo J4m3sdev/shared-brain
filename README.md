@@ -139,3 +139,7 @@ Intentionally not built: nothing runs the curator or the publisher automatically
 MIT, see [LICENSE](LICENSE).
 
 The copyright holder named in LICENSE is the owner's public GitHub handle, and it appears there and in repository references (such as links to this repo or its commits) on purpose, as attribution.
+
+## Local retrieval
+
+See [Query an existing vault](docs/query.md) for the optional navigation profile, separate privacy checks and scoped local lookup.
