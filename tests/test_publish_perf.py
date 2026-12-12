@@ -21,7 +21,7 @@ from test_publish import EID, INTAKE_NAME, NOTE, POSIX, PROJECT, ROOT, snapshot
 from test_slice3_fix_round import FixVault
 
 PROPOSALS = 60
-LIMIT = 3.0  # seconds each for the preview and the apply (about 0.9 s when measured)
+LIMIT = 5.0  # seconds each for the preview and the apply; about 1-2 s measured locally, 3.3 s on a slow CI runner, 12+ s before the fix
 
 
 def event_id(i: int) -> str:
