@@ -8,7 +8,8 @@ pre-commit hook. Explicit paths scan just those files or folders. Without git (o
 a work tree) it walks the folder, skipping .git, caches and pr1-* folders.
 
 Binary files (any NUL byte), files over 1 MiB, symlinks and anything that is not a
-regular file are skipped, never followed. A local deny-list (default
+regular file are skipped, never followed. --fail-on-skip reports skips as findings.
+A local deny-list (default
 .brain-privacy-deny.local at the repo root, one term per line) adds literal terms that
 must never be committed; it must be git-ignored, and a tracked deny-list refuses the run.
 .brain-privacy-allow (tracked) allows an exact number of hits of one rule in one file,
@@ -405,12 +406,12 @@ def lint(args) -> Report:
             if problem == "unreadable":
                 report.findings.append((path, 0, "unreadable"))
                 return
-            if problem is not None:
-                report.skipped[problem] += 1
-                return
-            hits = scan_bytes(data, terms)
+            hits = scan_bytes(data, terms) if problem is None else None
             if hits is None:
-                report.skipped["binary"] += 1
+                reason = problem or "binary"
+                report.skipped[reason] += 1
+                if args.fail_on_skip:
+                    report.findings.append((path, 0, "skipped-" + reason))
                 return
             report.scanned += 1
             results[path] = hits
@@ -509,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("paths", nargs="*", help="files or folders to scan instead")
     parser.add_argument("--staged", action="store_true",
                         help="scan staged blobs (for a pre-commit hook)")
+    parser.add_argument("--fail-on-skip", action="store_true",
+                        help="report each skipped file as a finding (exit 1)")
     parser.add_argument("--root", default=".", help="repo folder (default: .)")
     parser.add_argument("--deny-file", metavar="PATH",
                         help=f"local deny-list (default: {DENY_FILE} at the repo root)")

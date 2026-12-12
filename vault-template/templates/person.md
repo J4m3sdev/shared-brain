@@ -5,6 +5,9 @@ updated: "{{date:YYYY-MM-DD}}"
 type: person
 category: people
 tags: []
+aliases: []
+summary: null
+evidence_as_of: null
 ---
 
 # {{title}}

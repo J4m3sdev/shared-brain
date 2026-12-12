@@ -64,6 +64,7 @@ tools/               stdlib-only Python tools
   brain_validate.py    the validator
   brain_new_intake.py  writes one valid intake note, create-only
   brain_publish.py     applies proposals: the only writer of canonical notes
+  brain_query.py       indexes approved metadata for local lookup
   brain_lint_privacy.py  repo-wide privacy lint
   pre-commit-hook.sh   opt-in git pre-commit hook that runs the privacy lint
 skill/               the portable `brain` skill (SKILL.md) and per-host setup notes
@@ -122,10 +123,11 @@ It scans the repo with the validator's privacy patterns, plus an optional git-ig
 - **The intake writer** (`tools/brain_new_intake.py`): creates one valid intake note, create-only.
 - **The publisher** (`tools/brain_publish.py`): the only writer of canonical notes; applies proposals, holds the rest for a human's `--approve`, audits and rolls back, and records receipts.
 - **The privacy lint** (`tools/brain_lint_privacy.py`) with an opt-in pre-commit hook.
+- **Local lookup** (`tools/brain_query.py`) indexes selected notes by path, title, alias and file name. See [the query guide](docs/query.md) for access controls and evidence dates.
 - **The agent skill** (`skill/brain/SKILL.md`) with setup notes for Claude Code, Codex and other hosts, and **the curator prompt and checklist** (`curator/CURATOR.md`) with a starter proposal.
 - **Guides** for syncing with Obsidian Sync or a private git remote, and for connecting agent hosts (`docs/`).
 
-Intentionally not built: nothing runs the curator or the publisher automatically (you run them, or schedule them yourself); there is no vector search, no search index and no MCP server.
+**Intentionally not built** — There is no automatic runner for the curator or publisher, no vector search and no MCP server.
 
 ## What this is not
 

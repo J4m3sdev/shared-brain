@@ -712,6 +712,8 @@ def run(args) -> tuple[str, str | None, list[bv.Finding], str | None]:
         title = args.title if args.title is not None else args.scope.strip()
         if body is None:
             body = SKELETON.format(title=title)
+        elif not body.removeprefix("\ufeff").strip():
+            body = ""  # Let the validator report empty-body before adding a title.
         elif args.title is not None:
             body = f"# {title}\n\n{body}"
         rel, text, data = check_note(fields, body)

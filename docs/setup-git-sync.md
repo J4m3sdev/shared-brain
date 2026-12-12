@@ -13,7 +13,7 @@ The vault repository is separate from your checkout of shared-brain itself: the 
 The same rule as for any sync applies (see [setup-obsidian-sync.md](setup-obsidian-sync.md#roles-one-publisher-many-create-only-writers)): **one machine owns canonical writes.**
 
 - The **publisher machine** runs the curator and `tools/brain_publish.py`, and is the only machine that commits proposals, canonical notes, `_index/`, `_meta/publish-ledger.jsonl` and `intake/RECEIPTS.md`.
-- **Agent machines** only commit new intake notes, written with `tools/brain_new_intake.py`. Every intake file name holds a fresh uuid, so two machines never add the same file and intake commits never conflict.
+- **Agent machines** only commit new intake notes, written with `tools/brain_new_intake.py`. Give each distinct event a fresh UUID. When retrying one event, reuse its date, ID, agent and content.
 
 ## Set it up
 
@@ -50,11 +50,11 @@ The validator skips `.git/`, `.obsidian/` and `.trash/` at the vault root and ac
 
 - **Pull before** anything reads or writes the vault: before an agent starts, and above all before the curator and the publisher run, so they see every intake note that was pushed.
 - **Push after**: an agent machine pushes right after it wrote intake notes; the publisher machine pushes right after a publisher run, so receipts and new notes reach the agents.
-- Use `git pull --rebase`. On agent machines the local commits are only new intake notes, so a rebase always applies cleanly.
+- Use `git pull --rebase` and validate the combined vault before pushing.
 
 ## Conflict rules
 
-- Intake notes never conflict: each name is new and unique.
+- Distinct events use distinct IDs. A retry under another file name can still duplicate an event, even if Git reports no merge conflict.
 - Only the publisher machine commits canonical notes, `_index/`, the ledger, `intake/RECEIPTS.md` and proposals. If anything else ever changes one of those files on an agent machine, **the publisher machine's version wins**. A `git pull --rebase` then stops with a conflict; put the agent machine back to the remote's state and keep only its new intake notes (`main` is your branch name):
 
   ```sh
@@ -78,7 +78,7 @@ The validator skips `.git/`, `.obsidian/` and `.trash/` at the vault root and ac
 
   `git reset --hard` drops every local commit and every local change on that machine, which is right there: an agent machine only ever adds intake notes, and the loop puts back the ones the remote does not have yet. The reset runs only when the copy to `~/brain-pending` and the fetch both worked; if anything before it fails, the block stops with nothing reset (the parentheses keep `set -e` from closing your terminal). The agent sync script below then commits and pushes the notes as usual. Delete `~/brain-pending` once they are pushed.
 - **Never force-push**, and never rewrite pushed history: the ledger is append-only, and a rewrite could drop receipts or bring back a proposal that was already applied. If your git host can protect the branch against force pushes, turn that on.
-- If a push is rejected because the remote moved on, `git pull --rebase` and push again.
+- If the remote moves before an agent can push, run the agent script again to rebase and validate the combined vault.
 
 ## Automated sync for headless agents
 
@@ -98,11 +98,8 @@ refuse() { echo "brain-sync: refusing: $1; nothing pushed" >&2; exit 1; }
 NOTE='intake/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}-[a-z0-9][a-z0-9-]*[.]md'
 # git --raw lines on stdin: each adds (A) a regular file (100644) named like an intake note
 only_new_notes() { ! grep -v '^$' | grep -qvE "^:000000 100644 0+ [0-9a-f]+ A[[:space:]]$NOTE\$"; }
-# the privacy lint passes and reads every file (a skipped binary or large file fails)
 lint() {
-  OUT=$(python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" "$@" 2>&1) || {
-    printf '%s\n' "$OUT" >&2; return 1; }
-  case "$OUT" in *", skipped 0") ;; *) printf '%s\n' "$OUT" >&2; return 1 ;; esac
+  python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --fail-on-skip "$@" >&2
 }
 cd "$VAULT"
 git add -- intake/
@@ -129,8 +126,12 @@ for f in $OUTGOING; do
 done
 [ -z "$OUTGOING" ] || lint $OUTGOING || refuse "the privacy lint did not pass on a local commit"
 git pull --rebase --quiet
+python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict >&2 ||
+  refuse "the combined vault failed validation after rebase"
 git push --quiet
 ```
+
+The final check catches conflicts across machines that Git can merge cleanly. For example, two agents might retry one event with different file names. A `duplicate-event-id` stops the push and leaves the rebased commit local. Review both notes before retrying. Keep one submission for a genuine retry. If the events are distinct, recreate the unpublished one with a fresh ID. Run the script again so it checks the combined vault before pushing.
 
 If you keep a local deny-list, add `--deny-file "$BRAIN/.brain-privacy-deny.local"` to the lint line.
 
@@ -173,10 +174,16 @@ BRAIN="$HOME/shared-brain"                # your reviewed checkout of the tools
 VAULT="$HOME/my-brain"
 cd "$VAULT"
 git pull --rebase --quiet
+# The staged scan cannot check the contents of earlier commits.
+unpublished=$(git rev-list --count '@{upstream}..HEAD')
+if [ "$unpublished" != 0 ]; then
+  echo "brain-sync: review unpushed commits before running the publisher" >&2
+  exit 1
+fi
 # ... run the curator here ...
 python3 "$BRAIN/tools/brain_publish.py" --vault "$VAULT"   # exit 1 or 2: stop, push nothing
 git add -A
-python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --staged
+python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --staged --fail-on-skip
 python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict
 git diff --cached --quiet || git commit --quiet -m "publish: notes, proposals and receipts"
 git push --quiet
@@ -185,10 +192,10 @@ git push --quiet
 The script stops (`set -e`) and pushes nothing when anything goes wrong:
 
 - `brain_publish.py` exits `1` (a proposal failed: `stale_hash`, `invalid`, `audit_failed` or `apply_failed`) or `2` (a run-level problem, such as a rollback that could not undo everything). Read its output and fix the cause by hand before the next run; a proposal rejected for a privacy finding still holds the private text, so remove or fix that file before anything is pushed.
-- The privacy lint runs after `git add -A`, on exactly the staged files (`--staged`), so every new or changed text file that would be committed is scanned, canonical notes and new proposals included (the validator itself does not privacy-scan canonical notes). Exit `1` means a finding. A binary file (such as an image attachment) or one over 1 MiB is skipped, not scanned: the lint's summary line counts it (`skipped N`), so check such files yourself before they are pushed.
+- The privacy lint checks staged files, including canonical notes and new proposals. With `--fail-on-skip`, an unscanned file such as a binary attachment or a file over 1 MiB stops the job before commit and push. Review the reported paths locally. Keep unreviewed files out of Git.
 - The validator checks the whole vault with `--strict`; a rejected proposal that still has findings stops the push until a human removes or fixes it.
 
-The staged changes stay staged after a stop. Fix the problem, then commit them (or unstage them with `git reset`) before the next run: its first step, `git pull --rebase`, refuses to start while changes are staged.
+If the job finds unpushed commits, including a commit left by a previous failed push, it stops for manual review. Check all outgoing commits and validate the combined vault before retrying a push. If a check fails before commit, staged files stay staged. Resolve the finding, run the staged privacy check and strict validator again and finish the reviewed commit and push before restarting the job. A ledger larger than 1 MiB also requires manual review because it exceeds the scanner's file limit. Keep the ledger intact.
 
 Approvals happen on the publisher machine too (`--proposal <file> --approve <proposal_id> --approved-by <slug>`, see [publisher.md](publisher.md)), followed by a commit and a push.
 

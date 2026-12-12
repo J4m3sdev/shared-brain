@@ -1975,11 +1975,12 @@ AUTO_APPLY_OPS = ("create_file", "append_under_heading")
 OP_KINDS = ("create_file", "replace_once", "append_under_heading")
 
 
-def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> list[Finding]:
+def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root,
+                        preview: bytes | None = None) -> list[Finding]:
     """create_file must not overwrite; edits need an existing target whose bytes match
     expected_sha256. Only called when the vault root is a real vault."""
     rel = op["path"].replace("\\", "/")
-    state = _vault_path_state(vault_root, rel)
+    state = "file" if preview is not None else _vault_path_state(vault_root, rel)
     kind = op.get("op")
     if kind == "create_file":
         if state == "file":
@@ -1992,7 +1993,7 @@ def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> l
         return [Finding(path, line, "target-missing", f"operations[{i}]: target does not exist")]
     if state != "file" or not isinstance(op.get("expected_sha256"), str):
         return []  # reported by the path checks or the schema
-    data, problem = _read_nofollow(rel, vault_root)
+    data, problem = (preview, None) if preview is not None else _read_nofollow(rel, vault_root)
     if problem is not None:
         return [Finding(path, line, "file-error",
                         f"operations[{i}]: target could not be read to check expected_sha256")]
@@ -2033,7 +2034,8 @@ def _list_code_starts(lines: list[str], code: list[bool]) -> list[bool]:
 
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
                       config: dict | None, vault_root=None, raw_hits=(),
-                      auto_apply: bool = False, check_targets: bool = False) -> list[Finding]:
+                      auto_apply: bool = False, check_targets: bool = False,
+                      preview_targets: dict[str, bytes] | None = None) -> list[Finding]:
     findings = []
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
@@ -2104,7 +2106,8 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
                 path, open_line, rule, f"operations[{i}].path {msg}"
             ))
         if check_targets and not problems:
-            findings += _op_target_findings(path, open_line, i, op, vault_root)
+            preview = (preview_targets or {}).get(op["path"].replace("\\", "/"))
+            findings += _op_target_findings(path, open_line, i, op, vault_root, preview)
     return findings
 
 
@@ -2168,7 +2171,8 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
 
 
 def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
-                       vault_root: VaultRoot | None) -> list[Finding]:
+                       vault_root: VaultRoot | None, *,
+                       preview_targets: dict[str, bytes] | None = None) -> list[Finding]:
     findings: list[Finding] = _long_line_findings(path, text)
     if vault_root is not None and config is None:
         config, found = load_config(vault_root)
@@ -2309,6 +2313,7 @@ def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
         findings += _check_operations(
             path, *sections["Operations"], schema, config, vault_root, raw_hits,
             auto_apply=auto_apply, check_targets=check_targets,
+            preview_targets=preview_targets,
         )
     return findings
 

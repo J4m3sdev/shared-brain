@@ -5,6 +5,9 @@ updated: "{{date:YYYY-MM-DD}}"
 type: meeting
 category: meetings
 tags: []
+aliases: []
+summary: null
+evidence_as_of: null
 ---
 
 # {{title}}

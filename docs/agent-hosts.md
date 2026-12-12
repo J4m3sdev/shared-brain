@@ -59,4 +59,6 @@ Held proposals wait for a human, who approves one at a time on the publisher mac
 
 ## Optional: retrieval and MCP
 
-shared-brain has no search index and no MCP server, and does not need one. If you want agents to search the vault, or reach it through MCP, you can put your own read-only layer in front of the vault folder: a search tool, an index, or an Obsidian MCP server. Keep it read-only. Writes still go through intake: give such a layer no write access to canonical folders, `_meta/` or `intake/proposals/`, and let agents record what they learn with `brain_new_intake.py` as above.
+For exact lookups, use [the scoped local index](query.md) in `tools/brain_query.py`. The trusted host chooses the vault, reader policy and zone. Pass only the lookup text from the agent. Rebuild after approved notes change. A lookup returns selected metadata and never the note body.
+
+Full-text search or MCP requires a separate service. Keep it read-only and restrict its access to the approved scope. Send new information through `brain_new_intake.py`.

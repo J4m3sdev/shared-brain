@@ -123,7 +123,7 @@ Schema `pattern`s are matched with ASCII-only classes, and a final `$` matches o
 | `frontmatter` | Missing frontmatter or syntax outside the supported subset. |
 | `intake-schema` | Frontmatter fails `schemas/intake.schema.json`. |
 | `filename-mismatch` | `date`, `agent` or `event_id` differs from the filename. |
-| `empty-body` | Nothing after the frontmatter. |
+| `empty-body` | Nothing after the frontmatter. The writer checks an explicit body (including a file or stdin) for nonblank content before adding `--title`. Omit both body options to request a skeleton. |
 | `no-code-blocks` | A line opens a fenced code block (three or more backticks with no further backtick on that line, or three or more tildes followed by anything), at any indentation. |
 | `privacy-<name>` | A privacy pattern matched; see below. |
 | `html-comment` | Warning (an error with `--strict`): the body contains `<!--`, or a stray `-->`, outside a code block or inline code span. |

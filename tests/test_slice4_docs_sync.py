@@ -417,6 +417,45 @@ class GitSyncTests(unittest.TestCase):
         self.assertEqual(self.git(self.a, "log", "--format=%s").stdout.splitlines(),
                          ["Start the shared-brain vault"])
 
+    def test_publisher_refuses_unscanned_attachments(self):
+        start = self.remote_log()
+        head = self.git(self.a, "rev-parse", "HEAD").stdout
+        for content in (b"Acme\x00diagram", b"x" * (bv.MAX_FILE_BYTES + 1)):
+            with self.subTest(size=len(content)):
+                (self.a / "diagram.bin").write_bytes(content)
+                done = self.run_doc(PUBLISHER, self.a, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("skipped 1", done.stderr)
+                self.assertEqual(self.git(self.a, "rev-parse", "HEAD").stdout, head)
+                self.assertEqual(self.remote_log(), start)
+                self.git(self.a, "restore", "--staged", "diagram.bin")
+
+    def test_publisher_does_not_push_unchecked_local_history(self):
+        start = self.remote_log()
+        (self.a / "diagram.bin").write_bytes(b"Acme\x00diagram")
+        self.git(self.a, "add", "diagram.bin")
+        self.git(self.a, "commit", "-q", "-m", "Unreviewed attachment")
+        done = self.run_doc(PUBLISHER, self.a, check=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("unpushed commits", done.stderr)
+        self.assertEqual(self.remote_log(), start)
+
+    def test_agent_checks_event_ids_after_rebase_and_on_retry(self):
+        original = self.intake(self.a, EID_A, "coder")
+        retry = self.intake(self.b, EID_A, "scheduler")
+        self.assert_strict(self.a)
+        self.assert_strict(self.b)
+        self.run_doc(AGENT, self.a)
+        start = self.remote_log()
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                done = self.run_doc(AGENT, self.b, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("duplicate-event-id", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+                self.assertTrue((self.b / original).is_file())
+                self.assertTrue((self.b / retry).is_file())
+
     def test_concurrent_intake_never_conflicts(self):
         notes = {self.a: self.intake(self.a, EID_A, "scheduler"),
                  self.b: self.intake(self.b, EID_B, "coder")}

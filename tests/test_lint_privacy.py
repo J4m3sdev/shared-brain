@@ -274,6 +274,11 @@ class StagedTests(LintCase):
         data = self.lint_json("--staged")
         self.assertEqual(data["exit_code"], 0)
         self.assertEqual((data["skipped"]["binary"], data["skipped"]["symlink"]), (1, 1))
+        strict = self.lint_json("--staged", "--fail-on-skip")
+        self.assertEqual((strict["ok"], strict["exit_code"]), (False, 1))
+        self.assertEqual(strict["skipped"], data["skipped"])
+        self.assertEqual(self.rules(strict), {("blob.bin", 0, "skipped-binary"),
+                                              ("link.md", 0, "skipped-symlink")})
 
     def test_tracked_mode_lists_git_files_only(self):
         self.write("untracked.md", EMAIL + "\n")

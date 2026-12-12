@@ -148,6 +148,18 @@ class Result:
             out["approved_by"] = self.approved_by
         return out
 
+    def receipt(self) -> dict:
+        path = _recordable_path(self.path)
+        entry = {"ts": _now(), "proposal_id": self.proposal_id, "proposal_path": path,
+                 "proposal_sha256": self.final_sha or self.sha, "status": self.status,
+                 "ops": self.ops, "rules": [rule for rule, _ in self.rules],
+                 "events": self.events}
+        if path is None:
+            entry["proposal_ref"] = _path_ref(self.path)
+        if self.approved_by is not None:
+            entry["approved_by"] = self.approved_by
+        return entry
+
 
 def _finding(rule: str, message: str, path: str = ".") -> bv.Finding:
     return bv.Finding(path, 1, rule, message)
@@ -1178,13 +1190,13 @@ def _valid_record(record) -> bool:
             and ("approved_by" not in record or _slug(record["approved_by"]) is not None))
 
 
-def load_ledger(root: bv.VaultRoot) -> list[dict]:
-    """Every ledger record, in order. Anything that is not a regular, singly linked file
+def load_ledger(root: bv.VaultRoot) -> tuple[list[dict], int]:
+    """Records in order and their exact byte size. Anything but a regular, singly linked file
     of complete, valid records refuses the run: duplicate detection depends on it."""
     try:
         fd = bv._open_nofollow(LEDGER, root)
     except FileNotFoundError:
-        return []
+        return [], 0
     except (OSError, bv._NotRegular):
         raise Fatal([_finding("ledger-invalid", "the ledger is not a readable regular file",
                               LEDGER)]) from None
@@ -1217,7 +1229,15 @@ def load_ledger(root: bv.VaultRoot) -> list[dict]:
         if not _valid_record(record):
             raise Fatal([bv.Finding(LEDGER, n, "ledger-invalid", "not a valid ledger record")])
         records.append(record)
-    return records
+    return records, len(data)
+
+
+class LedgerFull(Exception):
+    """The next receipt would exceed the reader's limit."""
+
+
+def _ledger_line(record: dict) -> bytes:
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 class LedgerNotSynced(OSError):
@@ -1230,7 +1250,7 @@ def append_ledger(root: bv.VaultRoot, record: dict) -> None:
     file with one link. On a failed write the file is cut back to its old size, so no
     partial line stays. Raises OSError; LedgerNotSynced when only the final sync of
     _meta/ failed (the record was written)."""
-    line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    line = _ledger_line(record)
     dir_fd = _open_dirs(root, ["_meta"])
     try:
         fd = os.open(LEDGER.rsplit("/", 1)[1], LEDGER_FLAGS, 0o644, dir_fd=dir_fd)
@@ -1238,6 +1258,8 @@ def append_ledger(root: bv.VaultRoot, record: dict) -> None:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise OSError(errno.EINVAL, "the ledger is not a singly linked regular file")
+            if st.st_size + len(line) > MAX_LEDGER_BYTES:
+                raise OSError(errno.EFBIG, "ledger grew beyond the available space")
             try:
                 _write_all(fd, line)
                 os.fsync(fd)
@@ -1347,11 +1369,15 @@ class Loaded:
 
 class Publisher:
     def __init__(self, root: bv.VaultRoot, config: dict, records: list[dict], dry_run: bool,
-                 approve_path: str | None = None, approved_by: str | None = None):
+                 *, ledger_bytes: int, approve_path: str | None = None,
+                 approved_by: str | None = None):
         self.root = root
         self.config = config
         self.records = records
+        self.ledger_bytes = ledger_bytes
         self.dry_run = dry_run
+        # Only a dry run needs an in-memory view of earlier successful target edits.
+        self.preview_targets: dict[str, bytes] = {}
         self.approve_path = approve_path
         self.approved_by = approved_by
         self.schema = bv.load_schema("proposal")
@@ -1523,7 +1549,8 @@ class Publisher:
         if events and all(e in self.applied_events for e in events):
             raise Outcome("skipped_duplicate", [("events-applied", None)])
         plan, holds = self.checks(item, self.config)
-        if with_status(item.text, "applied") is None:
+        applied = with_status(item.text, "applied")
+        if applied is None:
             raise Outcome("invalid", [("status-line", None)])
         if data.get("status") == "held" and not approved:
             raise Outcome("held", holds or [("awaiting-approval", None)])
@@ -1533,17 +1560,22 @@ class Publisher:
             holds.append(("hold-after-hold", None))
         if holds and not approved:
             raise Outcome("held", holds)
-        if not self.dry_run:
-            result.final_sha = self.commit(item, approved)
         result.status = "applied"
+        if self.dry_run:
+            result.final_sha = _sha256(applied.encode("utf-8"))
+            self.preview_targets.update((path, after) for path, (_, after) in plan.items())
+        else:
+            # The final proposal digest and the timestamp have fixed encoded widths.
+            self.receipt_size(result.receipt())
+            result.final_sha = self.commit(item, approved)
 
     def checks(self, item: Loaded, config: dict) -> tuple[dict, list]:
         """Validate the proposal against the vault and config, check its sources and
         plan every write. Returns (plan, hold reasons); raises Outcome."""
         ops = operations_of(item.text)
         own = _own_rules(ops)
-        findings = bv.validate_proposal_file(item.rel, item.text, self.schema, config,
-                                             self.root)
+        findings = bv._validate_proposal(item.rel, item.text, self.schema, config, self.root,
+                                         preview_targets=self.preview_targets)
         if findings or own:
             rules = _op_rules(findings) + own
             stale = not own and all(rule in STALE_RULES for rule, _ in rules)
@@ -1573,6 +1605,8 @@ class Publisher:
                 raise Outcome("invalid", [("append-text", i)])
             if rel in plan:
                 original, current = plan[rel]
+            elif rel in self.preview_targets:
+                original = current = self.preview_targets[rel]
             else:
                 original = _read_rel(self.root, rel)[0]
                 current = original
@@ -1651,6 +1685,12 @@ class Publisher:
 
     # -- recording ----------------------------------------------------------
 
+    def receipt_size(self, entry: dict) -> int:
+        size = len(_ledger_line(entry))
+        if self.ledger_bytes + size > MAX_LEDGER_BYTES:
+            raise LedgerFull
+        return size
+
     def record(self, result: Result, item: Loaded) -> None:
         """Mark the proposal (held, or rejected after a failure) and append the receipt.
         A result identical to the last one recorded for the same unchanged file (same
@@ -1660,13 +1700,10 @@ class Publisher:
             if result.proposal_id is not None:
                 self.applied_ids.add(result.proposal_id)
             self.applied_events.update(_event_ids(item.data or {}))
-        if self.dry_run:
-            return
-        rules = [rule for rule, _ in result.rules]
-        path = _recordable_path(result.path)
+        entry = result.receipt()
+        rules = entry["rules"]
         key = _file_key(result.path)
         last = next((r for r in reversed(self.records) if _record_key(r) == key), None)
-        final = result.final_sha if result.status == "applied" else result.sha
         lost = None
         if result.status != "applied" and item.text is not None:
             # Tried on every run, also when the result repeats the last receipt: a status
@@ -1676,8 +1713,10 @@ class Publisher:
                 if marked is None:
                     raise Outcome("invalid", [("status-line", None)])
                 data = marked.encode("utf-8")
-                write_file(self.root, result.path, data, expect=item.raw)
-                final = _sha256(data)
+                if not self.dry_run:
+                    self.receipt_size(entry)
+                    write_file(self.root, result.path, data, expect=item.raw)
+                entry["proposal_sha256"] = _sha256(data)
             except (OSError, Outcome):
                 rules.append("status-not-updated")
             except RollbackFailed as e:
@@ -1688,16 +1727,13 @@ class Publisher:
                 lost = self.rollback_problems = e.problems
         if (lost is None and result.status != "applied" and last is not None
                 and last.get("proposal_sha256") == result.sha
-                and (result.sha is not None or path is not None)
+                and (result.sha is not None or entry["proposal_path"] is not None)
                 and last["status"] == result.status and last["rules"] == rules):
             return  # the same result for the same bytes, and the status line as before
-        entry = {"ts": _now(), "proposal_id": result.proposal_id, "proposal_path": path,
-                 "proposal_sha256": final, "status": result.status, "ops": result.ops,
-                 "rules": rules, "events": result.events}
-        if path is None:
-            entry["proposal_ref"] = _path_ref(result.path)
-        if result.approved_by is not None:
-            entry["approved_by"] = result.approved_by
+        self.ledger_bytes += self.receipt_size(entry)
+        if self.dry_run:
+            self.records.append(entry)  # Later revisions inherit holds within this preview.
+            return
         if result.status == "applied":
             self.trusted.add(len(self.records))  # this run's own, verified commit
         try:
@@ -1780,7 +1816,8 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
         lock_fd = take_lock(root)
         try:
             config = load_policy(root)
-            publisher = Publisher(root, config, load_ledger(root), args.dry_run,
+            records, ledger_bytes = load_ledger(root)
+            publisher = Publisher(root, config, records, args.dry_run, ledger_bytes=ledger_bytes,
                                   approved_by=args.approved_by)
             everything = [publisher.load(rel, kind) for rel, kind in publisher.candidates()]
             publisher.note_applied_files(everything)
@@ -1810,28 +1847,36 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
                 for path, rule in problems]
 
     for item in loaded:
+        result = None
         try:
             result = publisher.process(item)
+            if result is None:
+                continue
+            if result.record:
+                publisher.record(result, item)
+        except LedgerFull:
+            findings.append(_problem("ledger-full", "the next receipt would exceed the ledger"
+                                     " size limit; stopped before recording this proposal", LEDGER))
+            findings += rollback_findings(publisher.rollback_problems)
+            if not results or publisher.rollback_problems:
+                return results, findings
+            break  # Mirror any earlier receipts in this batch.
         except RollbackFailed as e:
             results.append(Result(item.rel, "apply_failed", rules=[("rollback-failed", None)]))
             findings += rollback_findings(e.problems)
             return results, findings  # the vault is not known to be consistent: stop
-        if result is None:
-            continue
-        results.append(result)
-        if not result.record:
-            continue
-        try:
-            publisher.record(result, item)
         except LedgerNotSynced as e:
             findings.append(_problem("ledger-sync-failed", "the receipt was written to the"
                                      f" ledger, but _meta/ could not be synced"
                                      f" ({_errno_name(e)}); it may not survive a crash. Run"
                                      " again to confirm it", LEDGER))
         except OSError as e:
+            if result is None:
+                raise  # The error came from processing, before the receipt.
             findings.append(_problem("ledger-write-failed", "the receipt could not be"
                                      f" written to the ledger ({_errno_name(e)}); the result"
                                      " above is not recorded", LEDGER))
+        results.append(result)
         # A status line write that was undone and left the proposal file changed: the
         # vault is not known to be consistent, so the run stops here too.
         findings += rollback_findings(publisher.rollback_problems)

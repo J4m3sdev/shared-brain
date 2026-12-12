@@ -36,6 +36,7 @@ Not covered by the validator:
 ```sh
 python3 tools/brain_lint_privacy.py                    # every git-tracked file (what CI runs)
 python3 tools/brain_lint_privacy.py --staged           # the staged blobs, for a pre-commit hook
+python3 tools/brain_lint_privacy.py --staged --fail-on-skip  # stop sync on incomplete scans
 python3 tools/brain_lint_privacy.py docs/ README.md    # just these files or folders
 python3 tools/brain_lint_privacy.py --root ~/my-brain  # another folder, such as a vault
 python3 tools/brain_lint_privacy.py --json             # one JSON document
@@ -73,6 +74,7 @@ or, if you keep your hooks in a folder of your own, set `git config core.hooksPa
 | `deny-term` | 1 | A line contains a term from the local deny-list. |
 | `allow-count` | 1 | An allow-list entry's count does not match, or its file was not scanned. |
 | `unreadable` | 1 | A file could not be read (for example, permission denied). |
+| `skipped-<reason>` | 1 | With `--fail-on-skip`, each file counted in `skipped` is also a finding at line 0. By default skips only affect the counts. |
 | `deny-file-tracked` | 2 | The deny-list file is tracked by git. |
 | `deny-file-not-ignored` | 2 | The deny-list file is inside the work tree but not git-ignored. |
 | `deny-file-missing` | 2 | The file given with `--deny-file` does not exist. |

@@ -13,6 +13,7 @@ from unittest import mock
 import _util  # noqa: F401
 import brain_query as bq
 
+ROOT = Path(__file__).resolve().parents[1]
 FIRST = "projects/alpha.md"
 SECOND = "projects/beta.md"
 
@@ -89,6 +90,37 @@ class QueryTests(unittest.TestCase):
         self.note(FIRST, "Acme", "One", age=-10)
         self.build()
         self.assertEqual(self.ask(), {"result": "STALE"})
+
+    def test_canonical_templates_do_not_invent_evidence(self):
+        templates = ROOT / "vault-template" / "templates"
+        for kind in ("daily-note", "decision", "meeting", "person", "project", "research"):
+            source = templates / f"{kind}.md"
+            text = source.read_text(encoding="utf-8")
+            text = text.replace("{{title}}", "Acme").replace("{{date:YYYY-MM-DD}}",
+                                                            date.today().isoformat())
+            data, _, _ = bq.bv.parse_frontmatter(text)
+            with self.subTest(template=source.name):
+                self.assertEqual(data["aliases"], [])
+                self.assertIsNone(data["summary"])
+                self.assertIsNone(data["evidence_as_of"])
+                path = data["category"] + "/acme.md"
+                note = self.vault / path
+                note.parent.mkdir(exist_ok=True)
+                note.write_text(text, encoding="utf-8")
+                self.grant(path)
+                self.build()
+                self.assertEqual(self.ask()["result"], "FOUND")
+                self.assertEqual(self.ask(max_age=1), {"result": "STALE"})
+
+    def test_documented_query_example(self):
+        guide = ROOT / "docs" / "query.md"
+        example = guide.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0]
+        (self.vault / FIRST).write_text(example, encoding="utf-8")
+        self.build()
+        result = self.ask("Studio Alpha")
+        self.assertEqual(result["path"], FIRST)
+        self.assertEqual(result["evidence_as_of"], "2026-01-15")
+        self.assertIn("contact form", result["summary"])
 
     def test_missing_index_and_changed_sibling_are_stale(self):
         self.assertEqual(self.ask(), {"result": "STALE"})
