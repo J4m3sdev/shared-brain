@@ -13,7 +13,9 @@ through descriptors opened from it with O_NOFOLLOW. Each file is staged in a tem
 file in its own folder, synced, recorded in the transaction's journal, and moved into
 place (link() for a new file, so nothing is ever replaced by a create; rename() for an
 edit), with the target and the folder re-checked right before and after. One exclusive
-lock on _meta/ is held for the whole run. See docs/publisher.md.
+lock on _meta/ is held for the whole run; a dry run writes nothing and takes no lock.
+The audits are cached per file (AuditCache), so a proposal re-validates only what it
+touched and what depends on it. See docs/publisher.md.
 
 Exit codes: 0 everything applied, held or skipped, a reconcile or reject recorded (or
 nothing to do); 1 at least one proposal was stale_hash, invalid, audit_failed or
@@ -1521,6 +1523,122 @@ def audit_key(f: bv.Finding) -> tuple[str, str, str]:
     return f.path, f.rule, f.message
 
 
+class _SeenFiles:
+    """The vault's file set as one check sees it: each membership test (a wiki link
+    target) is recorded, so the cached result depends on those names only."""
+
+    def __init__(self, files: set[str], reads: list):
+        self.files, self.reads = files, reads
+
+    def __contains__(self, rel) -> bool:
+        found = rel in self.files
+        self.reads.append(("file", rel, found))
+        return found
+
+
+@dataclass
+class _Cached:
+    config: str  # the config the check ran with (canonical JSON)
+    examples: bool
+    deps: list  # (kind, key, digest) of every read, path check, listing and link lookup
+    findings: list
+    events: dict  # what the check added to the duplicate event_id scan
+
+
+class AuditCache:
+    """bv._validate_vault, without validating again what cannot have changed.
+
+    Every audit still walks the whole vault and loads the config, and returns exactly
+    the findings of an uncached audit of the vault as it is now: a file's findings are
+    reused only when everything its check looked at is unchanged. A check is run with
+    root.reads set, so the validator records every read (bytes), path check (state),
+    folder listing (entries) and file set lookup (wiki links) it made below the pinned
+    root, its own file included; the cache keeps a digest of each result with the
+    findings. In a later audit each of those is looked up again (once per audit, and
+    cheap: no parsing or pattern scans) and compared, as are the config and the
+    examples flag the check got; any difference (a target the last proposal wrote, a
+    source that changed, an index regenerated, a dry run's simulated bytes, a write by
+    anyone else) and the file is checked again. So a proposal's audit re-validates
+    only the files it touched and the files that depend on them, and a rollback (real
+    or simulated) is picked up the same way. verify() compares one cached audit with
+    an uncached one, as a final check of a run."""
+
+    def __init__(self, root: bv.VaultRoot):
+        self.root = root
+        self.entries: dict[str, _Cached] = {}
+        self.now: dict = {}  # (kind, key) -> digest, looked up during this audit
+        self.files: set[str] = set()
+        self.checked = 0  # files validated (cache misses), for tests
+
+    def audit(self) -> list[bv.Finding]:
+        self.now = {}
+        try:
+            return bv._validate_vault(self.root, self.check)
+        finally:
+            self.now = {}
+
+    def verify(self) -> bool:
+        """A cached audit of the vault now equals an uncached one."""
+        cached = Counter(audit_key(f) for f in self.audit())
+        return cached == Counter(audit_key(f) for f in bv._validate_vault(self.root))
+
+    @staticmethod
+    def _digest(kind: str, value):
+        if kind == "read":
+            data, problem = value
+            return None if data is None else _sha256(data), problem
+        if kind == "list":
+            return value if isinstance(value, tuple) else tuple(sorted(value))
+        return value
+
+    def _lookup(self, kind: str, key):
+        """The digest of (kind, key) in the vault now, once per audit."""
+        if (kind, key) not in self.now:
+            if kind == "file":
+                value = key in self.files
+            elif kind == "read":
+                value = bv._read_nofollow(key, self.root)
+            elif kind == "state":
+                value = bv._vault_path_state(self.root, key)
+            else:
+                try:
+                    value = bv._list_dir(self.root, key)
+                except (OSError, ValueError) as e:
+                    value = (type(e).__name__, getattr(e, "errno", None))
+            self.now[(kind, key)] = self._digest(kind, value)
+        return self.now[(kind, key)]
+
+    def check(self, root, rel, files, config, schemas, examples, events) -> list:
+        """bv._check_vault_file, from the cache while everything it read is unchanged."""
+        self.files = files
+        key = json.dumps(config, sort_keys=True)
+        hit = self.entries.get(rel)
+        if (hit is not None and hit.config == key and hit.examples == examples
+                and all(self._lookup(kind, k) == digest for kind, k, digest in hit.deps)):
+            for event_id, paths in hit.events.items():
+                events.setdefault(event_id, []).extend(paths)
+            return list(hit.findings)
+        self.entries.pop(rel, None)
+        reads: list = []
+        mine: dict = {}
+        root.reads = reads
+        try:
+            findings = bv._check_vault_file(root, rel, _SeenFiles(files, reads), config,
+                                            schemas, examples, mine)
+        finally:
+            root.reads = None
+        self.checked += 1
+        deps = []
+        for kind, k, value in reads:
+            digest = self._digest(kind, value)
+            deps.append((kind, k, digest))
+            self.now.setdefault((kind, k), digest)
+        self.entries[rel] = _Cached(key, examples, deps, list(findings), mine)
+        for event_id, paths in mine.items():
+            events.setdefault(event_id, []).extend(paths)
+        return findings
+
+
 @dataclass
 class Loaded:
     rel: str
@@ -1559,6 +1677,8 @@ class Publisher:
         self.orphan_records: list[dict] = []
         self.orphan_files: list[Loaded] = []
         self.rollback_problems: list = []  # set by record when a status write was undone
+        self.audits = AuditCache(root)
+        self.committed = False  # a commit ran its audits this run (see verify_audits)
 
     # -- discovery ----------------------------------------------------------
 
@@ -1990,7 +2110,7 @@ class Publisher:
         return plan
 
     def audit(self) -> Counter:
-        return Counter(audit_key(f) for f in bv._validate_vault(self.root))
+        return Counter(audit_key(f) for f in self.audits.audit())
 
     def commit(self, item: Loaded, approved: bool) -> str:
         """Apply the plan, the touched indexes and, last, status: applied as one
@@ -1998,6 +2118,7 @@ class Publisher:
         repeated (inside the lock). After writing, any finding on this proposal, its
         sources, its targets or the touched indexes fails the audit, as does any other
         new finding; every write is then rolled back. Returns the new proposal sha256."""
+        self.committed = True
         before = self.audit()
         try:
             config = load_policy(self.root)
@@ -2194,7 +2315,9 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
                              ) from None
         raise Fatal([bv.symlink_finding("vault", True)]) from None
     with root:
-        lock_fd = take_lock(root)
+        # A dry run writes nothing, so it takes no lock: it never waits for a real run
+        # and never makes one wait (see docs/publisher.md).
+        lock_fd = None if args.dry_run else take_lock(root)
         try:
             config = load_policy(root)
             records, ledger_bytes = load_ledger(root)
@@ -2213,7 +2336,8 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
                 _check_approval(publisher, loaded, args)
             return _run(publisher, loaded, args.dry_run)
         finally:
-            os.close(lock_fd)
+            if lock_fd is not None:
+                os.close(lock_fd)
 
 
 def _reconcile(publisher: Publisher, loaded: list[Loaded], args):
@@ -2345,6 +2469,10 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
         findings += rollback_findings(publisher.rollback_problems)
         if findings:
             return results, findings
+    if publisher.committed and not publisher.audits.verify():
+        findings.append(_problem("audit-mismatch", "an uncached audit at the end of the run"
+                                 " differs from the cached one the proposals were audited"
+                                 " with; check the vault with brain_validate --strict"))
     if not dry_run:
         try:
             publisher.write_receipts()

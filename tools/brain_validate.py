@@ -1422,6 +1422,9 @@ class VaultRoot:
         # Only the publisher's dry run overlays planned file bytes. Reads, path
         # checks and directory walks must agree about the same simulated vault.
         self.preview: dict[str, bytes] | None = None
+        # Only the publisher's audit cache sets this: every read, path check and
+        # listing below the root is then recorded as (kind, key, result); see _record.
+        self.reads: list | None = None
 
     def close(self) -> None:
         if self.fd is not None:
@@ -1505,9 +1508,23 @@ class _NotRegular(Exception):
     pass
 
 
+def _record(root, kind: str, key, value):
+    """value, after noting (kind, key, value) in root.reads when it is set: the
+    publisher's audit cache learns everything a check looked at below the root, so it
+    can tell when a cached result still holds. Reads, path checks and listings below
+    a VaultRoot all pass through here."""
+    if isinstance(root, VaultRoot) and root.reads is not None:
+        root.reads.append((kind, key, value))
+    return value
+
+
 def _read_nofollow(path, root=None) -> tuple[bytes | None, str | None]:
     """(data, None), or (None, problem) with problem one of 'symlink', 'not-regular',
     'too-large' or the OSError class name. Reads at most MAX_FILE_BYTES + 1 bytes."""
+    return _record(root, "read", path, _read_nofollow_at(path, root))
+
+
+def _read_nofollow_at(path, root=None) -> tuple[bytes | None, str | None]:
     if isinstance(root, VaultRoot) and root.preview and path in root.preview:
         data = root.preview[path]
         return (data, None) if len(data) <= MAX_FILE_BYTES else (None, "too-large")
@@ -1813,6 +1830,10 @@ def _vault_path_state(root, rel: str) -> str:
     means the operating system refused a lookup (permissions, a name that is too long
     or cannot be encoded, a root that cannot be opened). Only a missing component
     (ENOENT) is 'missing'. Never raises."""
+    return _record(root, "state", rel, _path_state(root, rel))
+
+
+def _path_state(root, rel: str) -> str:
     if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
         return "error"
     parts = rel.split("/")
@@ -2403,6 +2424,15 @@ def _disk_entries(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, st
 
 def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
     """List the real entries plus any files and folders created in this preview."""
+    try:
+        entries = _list_dir_at(root, parts)
+    except (OSError, ValueError) as e:
+        _record(root, "list", tuple(parts), (type(e).__name__, getattr(e, "errno", None)))
+        raise
+    return _record(root, "list", tuple(parts), entries)
+
+
+def _list_dir_at(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
     if not root.preview:
         return _disk_entries(root, parts)
     prefix = "/".join(parts) + "/" if parts else ""
@@ -3047,7 +3077,10 @@ def validate_vault(root, *, profile: str = "default") -> list[Finding]:
         return _validate_vault(handle)
 
 
-def _validate_vault(root: VaultRoot) -> list[Finding]:
+def _validate_vault(root: VaultRoot, check_file=None) -> list[Finding]:
+    """Every finding of the vault. check_file, when given, is called in place of
+    _check_vault_file with the same arguments (the publisher's audit cache)."""
+    check_file = check_file or _check_vault_file
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
     findings += missing
@@ -3069,8 +3102,7 @@ def _validate_vault(root: VaultRoot) -> list[Finding]:
     file_set, examples = set(walk.files), root.examples
     for rel in walk.files:
         try:
-            findings += _check_vault_file(root, rel, file_set, config, schemas, examples,
-                                          events)
+            findings += check_file(root, rel, file_set, config, schemas, examples, events)
         except Exception as e:  # noqa: BLE001 - one bad file must not abort the run
             findings.append(Finding(rel, 1, "file-error",
                                     f"unexpected {type(e).__name__} while checking this file"))
