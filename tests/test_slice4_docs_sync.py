@@ -440,6 +440,31 @@ class GitSyncTests(unittest.TestCase):
         self.assertIn("unpushed commits", done.stderr)
         self.assertEqual(self.remote_log(), start)
 
+    def test_agent_refuses_a_filtered_commit_even_when_git_reports_a_clean_tree(self):
+        start = self.remote_log()
+        note = self.intake(self.b, EID_B, "coder")
+        (self.b / ".git/info/attributes").write_text(note + " filter=acme\n", encoding="utf-8")
+        self.git(self.b, "config", "filter.acme.clean", "cat; printf '\\000'")
+        self.git(self.b, "add", note)
+        self.git(self.b, "commit", "-qm", "intake: local note")
+        self.assertIn("\x00", self.git(self.b, "show", "HEAD:" + note).stdout)
+        self.assertNotIn(b"\x00", (self.b / note).read_bytes())
+        self.assertEqual(self.git(self.b, "status", "--porcelain").stdout, "")
+        done = self.run_doc(AGENT, self.b, check=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("differs from the committed bytes", done.stderr)
+        self.assertEqual(self.remote_log(), start)
+
+    def test_scripts_do_not_push_local_tags_with_the_checked_commit(self):
+        for marker, clone, eid in ((AGENT, self.b, EID_B), (PUBLISHER, self.a, EID_A)):
+            with self.subTest(marker=marker):
+                self.git(clone, "config", "push.followTags", "true")
+                self.git(clone, "tag", "-a", "local", "-m", "Local annotation")
+                note = self.intake(clone, eid, "coder")
+                self.run_doc(marker, clone)
+                self.git(self.remote, "show", "main:" + note)
+                self.assertEqual(self.git(self.remote, "tag", "--list").stdout, "")
+
     def test_history_read_errors_stop_the_agent(self):
         start = self.remote_log()
         self.intake(self.b, EID_A, "coder")

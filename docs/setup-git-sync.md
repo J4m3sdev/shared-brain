@@ -136,6 +136,10 @@ git diff --quiet "$tip" -- || refuse "local changes do not match the commit"
 for f in $OUTGOING; do
   python3 "$BRAIN/tools/brain_validate.py" --strict "$f" >&2 ||
     refuse "$f does not pass the validator"
+  # A clean Git status can hide a content filter or line-ending conversion.
+  blob=$(git rev-parse "$tip:$f")
+  raw=$(git hash-object --no-filters -- "$f")
+  [ "$raw" = "$blob" ] || refuse "$f differs from the committed bytes"
 done
 [ -z "$OUTGOING" ] || lint $OUTGOING || refuse "the privacy lint did not pass on a local commit"
 python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict >&2 ||
@@ -143,12 +147,14 @@ python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict >&2 ||
 branch=$(git symbolic-ref --short HEAD)
 remote=$(git config --get "branch.$branch.remote")
 ref=$(git config --get "branch.$branch.merge")
-git push --quiet -- "$remote" "$tip:$ref"
+git push --quiet --no-follow-tags -- "$remote" "$tip:$ref"
 ```
 
 The final check catches conflicts across machines that Git can merge cleanly. For example, two agents might retry one event with different file names. A `duplicate-event-id` stops the push and leaves the rebased commit local. Review both notes before retrying. Keep one submission for a genuine retry. If the events are distinct, recreate the unpublished one with a fresh ID. Run the script again so it checks the combined vault before pushing.
 
-Both scripts push only the checked commit to its configured upstream branch. Run one job per clone and keep the checkout idle during sync. If a hook changes the scanned tree, the commit stays local for review. If a history check fails, fix the Git error and rerun the checks.
+Both scripts push only the checked commit to its configured upstream branch and leave local tags alone. Run one job per clone and keep the checkout idle during sync. If a hook changes the scanned tree, the commit stays local for review. If a history check fails, fix the Git error and rerun the checks.
+
+The agent compares each outgoing note with its committed bytes before pushing. Keep intake files byte-for-byte identical across clones. If the check fails, review Git content filters and line-ending settings. A conversion can change the bytes covered by a privacy scan or a proposal's source hash.
 
 If you keep a local deny-list, add `--deny-file "$BRAIN/.brain-privacy-deny.local"` to the lint line.
 
@@ -217,7 +223,7 @@ fi
 branch=$(git symbolic-ref --short HEAD)
 remote=$(git config --get "branch.$branch.remote")
 ref=$(git config --get "branch.$branch.merge")
-git push --quiet -- "$remote" "$tip:$ref"
+git push --quiet --no-follow-tags -- "$remote" "$tip:$ref"
 ```
 
 The script stops (`set -e`) and pushes nothing when anything goes wrong:
