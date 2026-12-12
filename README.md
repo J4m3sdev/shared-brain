@@ -1,3 +1,10 @@
+<a href="https://github.com/J4m3sdev/shared-brain">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/card-shared-brain-dark.svg">
+    <img alt="shared-brain: Obsidian-first shared memory for AI agents. Claude, Codex, Gemini, Grok, Cursor and any CLI feed one Obsidian vault." src="docs/assets/card-shared-brain-light.svg" width="100%">
+  </picture>
+</a>
+
 # shared-brain
 
 **Files, not a database. A review queue, not last-write-wins. Works with any agent that can create a file.**
