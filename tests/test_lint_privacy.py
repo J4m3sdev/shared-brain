@@ -264,6 +264,20 @@ class StagedTests(LintCase):
         data = self.lint_json("--staged")
         self.assertEqual(self.rules(data), {("notes.md", 2, "privacy-email-address")})
 
+    def test_incomplete_staged_reads_are_never_clean(self):
+        git_read = blp._git
+        for command in (["ls-files", "-s", "-z"], ["cat-file", "--batch"]):
+            def incomplete(root, args, stdin=None, target=command):
+                out = git_read(root, args, stdin)
+                if args == target:
+                    return b"" if args[0] == "ls-files" else out[:-2]
+                return out
+
+            with self.subTest(command=command), mock.patch.object(blp, "_git", incomplete):
+                code, _, err = self.lint("--staged", "--fail-on-skip")
+                self.assertEqual(code, 2)
+                self.assertIn("git-failed", err)
+
     def test_staged_skips_symlinks_and_binaries(self):
         self.write("blob.bin", None, b"\0" + IPV4.encode())
         try:

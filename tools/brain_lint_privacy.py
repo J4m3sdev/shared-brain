@@ -177,6 +177,7 @@ def staged_blobs(root: str, report: Report):
         fields = meta.split()
         if path not in wanted or len(fields) != 3 or fields[2] != "0":
             continue
+        wanted.remove(path)
         mode, sha = fields[0], fields[1]
         if mode == "120000":
             yield path, None, "symlink"
@@ -184,6 +185,8 @@ def staged_blobs(root: str, report: Report):
             yield path, None, "not-regular"
         else:
             entries.append((path, sha))
+    if wanted:  # The index changed or its listing was incomplete.
+        raise Usage("git-failed")
     if not entries:
         return
     checked = _git(root, ["cat-file", "--batch-check"],
@@ -196,26 +199,30 @@ def staged_blobs(root: str, report: Report):
     small = []
     for (path, sha), line in zip(entries, lines, strict=True):
         parts = line.split()
-        if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
+        if len(parts) != 3 or parts[:2] != [sha, "blob"] or not parts[2].isdigit():
             raise Usage("git-failed")
-        if int(parts[2]) > MAX_BYTES:
+        size = int(parts[2])
+        if size > MAX_BYTES:
             yield path, None, "too-large"
         else:
-            small.append((path, sha))
+            small.append((path, sha, size))
     if not small:
         return
-    out = _git(root, ["cat-file", "--batch"], "".join(sha + "\n" for _, sha in small).encode())
+    batch = "".join(sha + "\n" for _, sha, _ in small).encode("ascii")
+    out = _git(root, ["cat-file", "--batch"], batch)
     if out is None:
         raise Usage("git-failed")
     pos = 0
-    for path, _ in small:
+    for path, sha, size in small:
+        expected = f"{sha} blob {size}".encode("ascii")
         end = out.find(b"\n", pos)
-        header = out[pos:end].split()
-        if end < 0 or len(header) != 3 or not header[2].isdigit():
+        stop = end + 1 + size
+        if end < 0 or out[pos:end] != expected or out[stop:stop + 1] != b"\n":
             raise Usage("git-failed")
-        size = int(header[2])
-        yield path, out[end + 1:end + 1 + size], None
-        pos = end + 1 + size + 1
+        yield path, out[end + 1:stop], None
+        pos = stop + 1
+    if pos != len(out):
+        raise Usage("git-failed")
 
 
 # --------------------------------------------------------------------------

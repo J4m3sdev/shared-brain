@@ -96,42 +96,59 @@ trap 'rmdir "$LOCK"' EXIT
 trap 'exit 1' INT TERM
 refuse() { echo "brain-sync: refusing: $1; nothing pushed" >&2; exit 1; }
 NOTE='intake/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}-[a-z0-9][a-z0-9-]*[.]md'
-# git --raw lines on stdin: each adds (A) a regular file (100644) named like an intake note
-only_new_notes() { ! grep -v '^$' | grep -qvE "^:000000 100644 0+ [0-9a-f]+ A[[:space:]]$NOTE\$"; }
+# Accept only additions of regular intake notes. grep must find no bad line (exit 1).
+only_new_notes() {
+  rc=0
+  printf '%s\n' "$1" | LC_ALL=C grep -vE "^$|^:000000 100644 0+ [0-9a-f]+ A[[:space:]]$NOTE\$" >/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+}
 lint() {
   python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --fail-on-skip "$@" >&2
 }
 cd "$VAULT"
 git add -- intake/
-if ! git diff --cached --quiet; then
-  git diff --cached --raw --no-renames --no-abbrev | only_new_notes ||
-    refuse "something other than new intake notes is staged"
-  for f in $(git diff --cached --name-only); do
+staged=$(git write-tree)
+changes=$(git diff --cached --raw --no-renames --no-abbrev) || refuse "cannot read staged changes"
+if [ -n "$changes" ]; then
+  only_new_notes "$changes" || refuse "something other than new intake notes is staged"
+  names=$(git diff --cached --name-only) || refuse "cannot list staged notes"
+  for f in $names; do
     python3 "$BRAIN/tools/brain_validate.py" --strict "$f" >&2 ||
       refuse "$f does not pass the validator"
   done
   lint --staged || refuse "the privacy lint did not pass on the staged notes"
   git commit --quiet -m "intake: new notes"
+  committed=$(git rev-parse 'HEAD^{tree}')
+  [ "$committed" = "$staged" ] || refuse "the commit differs from the scanned tree"
 fi
 git fetch --quiet
-# every local commit the remote does not have yet: no merges, only new intake notes
-git rev-list --merges '@{upstream}..HEAD' | grep -q . &&
-  refuse "a local merge commit is not on the remote"
-git log --raw --no-renames --no-abbrev --format= '@{upstream}..HEAD' | only_new_notes ||
-  refuse "a local commit changes something other than new intake notes"
-OUTGOING=$(git log --name-only --format= '@{upstream}..HEAD' | sort -u)
+# Check Git's own exit status. A failed read must never look like empty history.
+base=$(git rev-parse '@{upstream}')
+merges=$(git rev-list --merges "$base..HEAD") || refuse "cannot check for local merges"
+[ -z "$merges" ] || refuse "a local merge commit is not on the remote"
+git rebase --quiet "$base"
+tip=$(git rev-parse HEAD)
+history=$(git log --raw --no-renames --no-abbrev --format= "$base..$tip") ||
+  refuse "cannot check local history"
+only_new_notes "$history" || refuse "a local commit changes something other than new intake notes"
+OUTGOING=$(git log --name-only --format= "$base..$tip") || refuse "cannot list outgoing notes"
+git diff --quiet "$tip" -- || refuse "local changes do not match the commit"
 for f in $OUTGOING; do
   python3 "$BRAIN/tools/brain_validate.py" --strict "$f" >&2 ||
     refuse "$f does not pass the validator"
 done
 [ -z "$OUTGOING" ] || lint $OUTGOING || refuse "the privacy lint did not pass on a local commit"
-git pull --rebase --quiet
 python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict >&2 ||
   refuse "the combined vault failed validation after rebase"
-git push --quiet
+branch=$(git symbolic-ref --short HEAD)
+remote=$(git config --get "branch.$branch.remote")
+ref=$(git config --get "branch.$branch.merge")
+git push --quiet -- "$remote" "$tip:$ref"
 ```
 
 The final check catches conflicts across machines that Git can merge cleanly. For example, two agents might retry one event with different file names. A `duplicate-event-id` stops the push and leaves the rebased commit local. Review both notes before retrying. Keep one submission for a genuine retry. If the events are distinct, recreate the unpublished one with a fresh ID. Run the script again so it checks the combined vault before pushing.
+
+Both scripts push only the checked commit to its configured upstream branch. Run one job per clone and keep the checkout idle during sync. If a hook changes the scanned tree, the commit stays local for review. If a history check fails, fix the Git error and rerun the checks.
 
 If you keep a local deny-list, add `--deny-file "$BRAIN/.brain-privacy-deny.local"` to the lint line.
 
@@ -175,18 +192,32 @@ VAULT="$HOME/my-brain"
 cd "$VAULT"
 git pull --rebase --quiet
 # The staged scan cannot check the contents of earlier commits.
-unpublished=$(git rev-list --count '@{upstream}..HEAD')
-if [ "$unpublished" != 0 ]; then
+base=$(git rev-parse '@{upstream}')
+head=$(git rev-parse HEAD)
+if [ "$head" != "$base" ]; then
   echo "brain-sync: review unpushed commits before running the publisher" >&2
   exit 1
 fi
 # ... run the curator here ...
 python3 "$BRAIN/tools/brain_publish.py" --vault "$VAULT"   # exit 1 or 2: stop, push nothing
 git add -A
+staged=$(git write-tree)
 python3 "$BRAIN/tools/brain_lint_privacy.py" --root "$VAULT" --staged --fail-on-skip
 python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict
-git diff --cached --quiet || git commit --quiet -m "publish: notes, proposals and receipts"
-git push --quiet
+original=$(git rev-parse "$base^{tree}")
+[ "$staged" != "$original" ] || exit 0
+git commit --quiet -m "publish: notes, proposals and receipts"
+tip=$(git rev-parse HEAD)
+committed=$(git rev-parse "$tip^{tree}")
+parents=$(git rev-list --parents -n 1 "$tip")
+if [ "$committed" != "$staged" ] || [ "$parents" != "$tip $base" ]; then
+  echo "brain-sync: commit differs from the scanned tree or expected history" >&2
+  exit 1
+fi
+branch=$(git symbolic-ref --short HEAD)
+remote=$(git config --get "branch.$branch.remote")
+ref=$(git config --get "branch.$branch.merge")
+git push --quiet -- "$remote" "$tip:$ref"
 ```
 
 The script stops (`set -e`) and pushes nothing when anything goes wrong:

@@ -440,6 +440,42 @@ class GitSyncTests(unittest.TestCase):
         self.assertIn("unpushed commits", done.stderr)
         self.assertEqual(self.remote_log(), start)
 
+    def test_history_read_errors_stop_the_agent(self):
+        start = self.remote_log()
+        self.intake(self.b, EID_A, "coder")
+        self.git(self.b, "add", "intake")
+        self.git(self.b, "commit", "-qm", "intake: new notes")
+        wrapper = self.base / "git"
+        wrapper.write_text('#!/bin/sh\n[ "$1" != "$FAIL_COMMAND" ] || exit 2\n'
+                           'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o700)
+        for command in ("rev-list", "log"):
+            with self.subTest(command=command), mock.patch.dict(
+                os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"],
+                REAL_GIT=GIT, FAIL_COMMAND=command
+            ):
+                done = self.run_doc(AGENT, self.b, check=False)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("brain-sync: refusing:", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_commit_hook_cannot_add_unscanned_files_to_a_push(self):
+        start = self.remote_log()
+        hook = self.base / "no-hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nprintf 'Acme\\000diagram' > diagram.bin\n"
+                        "git add -- diagram.bin\n", encoding="utf-8")
+        hook.chmod(0o700)
+        for marker, clone in ((AGENT, self.b), (PUBLISHER, self.a)):
+            with self.subTest(marker=marker):
+                self.intake(clone, EID_A, "coder")
+                done = self.run_doc(marker, clone, check=False)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("scanned tree", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+                retry = self.run_doc(marker, clone, check=False)
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertEqual(self.remote_log(), start)
+
     def test_agent_checks_event_ids_after_rebase_and_on_retry(self):
         original = self.intake(self.a, EID_A, "coder")
         retry = self.intake(self.b, EID_A, "scheduler")

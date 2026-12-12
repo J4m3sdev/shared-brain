@@ -82,6 +82,6 @@ or, if you keep your hooks in a folder of your own, set `git config core.hooksPa
 | `allow-file-invalid` | 2 | An allow-list entry is malformed, has no reason, names an unknown rule or repeats an entry. |
 | `root-missing` | 2 | `--root` is not a folder. |
 | `git-unavailable` | 2 | `--staged` outside a git work tree or without git. |
-| `git-failed` | 2 | A git command failed. |
+| `git-failed` | 2 | A Git command failed, a staged path disappeared, or the returned blob data was incomplete or inconsistent. |
 | `path-missing` | 2 | A path argument does not exist. |
 | `walk-failed` | 2 | Outside git, a folder could not be listed, so the scan is incomplete. |
