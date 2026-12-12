@@ -52,6 +52,7 @@ STATUSES = ("applied", "held", "stale_hash", "invalid", "skipped_duplicate", "au
 FAILED = ("stale_hash", "invalid", "audit_failed", "apply_failed")
 META = "_meta"
 LEDGER = "_meta/publish-ledger.jsonl"
+HOLDS = "_meta/publish-holds.jsonl"  # a second, independent copy of the hold memory
 RECEIPTS = "intake/RECEIPTS.md"
 PROPOSALS = "intake/proposals"
 CURRENT_STATE = "current state.md"
@@ -69,6 +70,20 @@ OP_INDEX_RE = re.compile(r"operations\[([0-9]+)\]")
 # Validator findings that mean the vault moved on since the curator hashed it.
 STALE_RULES = frozenset({"source-hash-mismatch", "expected-hash-mismatch", "create-exists",
                          "target-missing"})
+# Hold reasons come in two kinds. A human's --approve clears only REVIEWABLE holds (the
+# approval rules, and the memory of an earlier hold). An INTEGRITY hold means the ledger
+# and the proposal files disagree about what was already applied: approving would risk
+# applying a change twice, so only --reconcile clears it. A rule in neither set is treated
+# as an integrity hold (fail closed).
+REVIEWABLE_HOLDS = frozenset({
+    "hold-mode", "hold-op", "hold-contradiction", "hold-unverified-claim",
+    "hold-verification", "hold-current-state", "hold-status-change", "awaiting-approval",
+    "hold-after-hold", "hold-overlaps-held"})
+INTEGRITY_HOLDS = frozenset({"hold-unrecorded-applied"})
+assert not REVIEWABLE_HOLDS & INTEGRITY_HOLDS
+# Rules of the receipts --reconcile writes (see Publisher.reconcile).
+RECONCILE_BOUND = "reconciled-bound"
+RECONCILE_SUPERSEDED = "reconciled-superseded"
 # Findings another pending or held proposal gets when an apply changes its target; it is
 # stale now and gets its own stale_hash receipt when processed, so the audit allows them.
 LIVE_TARGET_RULES = frozenset({"expected-hash-mismatch", "create-exists", "target-missing"})
@@ -139,6 +154,8 @@ class Result:
     sha: str | None = None  # sha256 of the proposal bytes as loaded
     final_sha: str | None = None  # after status: applied
     record: bool = True  # False: reported only (a status: applied file), never recorded
+    targets: list[str] = field(default_factory=list)  # _target_refs of the operations
+    held_sha: str | None = None  # the sha of the held version this outcome resolves
 
     def to_dict(self) -> dict:
         out = {"path": _shown(self.path), "status": self.status,
@@ -158,6 +175,10 @@ class Result:
             entry["proposal_ref"] = _path_ref(self.path)
         if self.approved_by is not None:
             entry["approved_by"] = self.approved_by
+        if self.status == "held" and self.targets:
+            entry["target_refs"] = list(self.targets)
+        if self.held_sha is not None:
+            entry["held_sha256"] = self.held_sha
         return entry
 
 
@@ -818,6 +839,61 @@ def _event_ids(data: dict) -> list[str]:
             if isinstance(e, dict) and isinstance(e.get("event_id"), str)]
 
 
+def _target_ref(path: str) -> str:
+    """sha256 of a target path as the hold memory records it: '/' separators, case
+    folded (a case variant names the same file on many systems), so no path is shown."""
+    norm = posixpath.normpath(path.replace("\\", "/")).casefold()
+    return _sha256(norm.encode("utf-8", "surrogatepass"))
+
+
+def _target_refs(ops) -> list[str]:
+    """The sorted _target_ref of every operation's path."""
+    return sorted({_target_ref(op["path"]) for op in (ops if isinstance(ops, list) else [])
+                   if isinstance(op, dict) and isinstance(op.get("path"), str)})
+
+
+def _unapprovable(holds: list) -> list:
+    """The holds an approval cannot clear: every one that is not REVIEWABLE."""
+    return [h for h in holds if h[0] not in REVIEWABLE_HOLDS]
+
+
+@dataclass
+class Hold:
+    """One held proposal file in the hold memory: everything it was held with."""
+    key: str  # its _file_key
+    sha: str | None  # proposal_sha256 of its latest held receipt
+    events: set = field(default_factory=set)
+    targets: set = field(default_factory=set)
+
+
+def hold_memory(records: list[dict]) -> tuple[dict[str, Hold], set[str], set[str]]:
+    """(unresolved holds by file key, every file key ever held, every proposal_id ever
+    held) from receipts in order. A hold is resolved by a later receipt for the same file
+    that is applied, or that carries held_sha256 equal to the held version's sha256 (the
+    publisher's outcome for the unchanged held version: approved and applied, or
+    rejected as stale, invalid or a duplicate). Editing, renaming, deleting or retyping
+    the status of a held proposal never resolves its hold."""
+    open_: dict[str, Hold] = {}
+    keys: set[str] = set()
+    pids: set[str] = set()
+    for record in records:
+        # An old record that names no file still holds its proposal_id and events.
+        key = _record_key(record) or "record:" + str(record.get("proposal_sha256"))
+        if record["status"] == "held":
+            keys.add(key)
+            if record["proposal_id"] is not None:
+                pids.add(record["proposal_id"])
+            hold = open_.setdefault(key, Hold(key, None))
+            hold.sha = record.get("proposal_sha256")
+            hold.events.update(e["event_id"] for e in record["events"])
+            hold.targets.update(record.get("target_refs", []))
+        elif key in open_ and (record["status"] == "applied"
+                               or (record.get("held_sha256") is not None
+                                   and record["held_sha256"] == open_[key].sha)):
+            del open_[key]
+    return open_, keys, pids
+
+
 def with_status(text: str, status: str) -> str | None:
     """text with only its frontmatter 'status:' line set to status, or None when that
     line is not a plain one-line value or the result would decode to anything else. A
@@ -1179,7 +1255,8 @@ _RULE_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _PROPOSAL_PATH_RE = re.compile(r"intake/proposals/[^/\\]+\.md")
 RECORD_KEYS = {"ts", "proposal_id", "proposal_path", "status", "ops", "rules", "events"}
-RECORD_OPTIONAL = {"proposal_sha256", "approved_by", "proposal_ref"}
+RECORD_OPTIONAL = {"proposal_sha256", "approved_by", "proposal_ref", "target_refs",
+                   "held_sha256"}
 
 
 def _valid_event(event) -> bool:
@@ -1221,39 +1298,53 @@ def _valid_record(record) -> bool:
             and all(isinstance(r, str) and _RULE_RE.fullmatch(r) for r in record["rules"])
             and isinstance(record["events"], list)
             and all(_valid_event(e) for e in record["events"])
-            and ("approved_by" not in record or _slug(record["approved_by"]) is not None))
+            and ("approved_by" not in record or _slug(record["approved_by"]) is not None)
+            and ("target_refs" not in record or (
+                isinstance(record["target_refs"], list)
+                and all(isinstance(t, str) and _HEX64_RE.fullmatch(t)
+                        for t in record["target_refs"])))
+            and ("held_sha256" not in record or (
+                isinstance(record["held_sha256"], str)
+                and bool(_HEX64_RE.fullmatch(record["held_sha256"])))))
 
 
 def load_ledger(root: bv.VaultRoot) -> tuple[list[dict], int]:
     """Records in order and their exact byte size. Anything but a regular, singly linked file
     of complete, valid records refuses the run: duplicate detection depends on it."""
+    return _load_records(root, LEDGER, "ledger-invalid", "the ledger")
+
+
+def load_holds(root: bv.VaultRoot) -> list[dict]:
+    """The records of _meta/publish-holds.jsonl, the second copy of the hold memory (the
+    held receipts and the receipts that resolve a hold), under the ledger's rules."""
+    return _load_records(root, HOLDS, "holds-invalid", "the hold memory")[0]
+
+
+def _load_records(root: bv.VaultRoot, rel: str, rule: str,
+                  name: str) -> tuple[list[dict], int]:
     try:
-        fd = bv._open_nofollow(LEDGER, root)
+        fd = bv._open_nofollow(rel, root)
     except FileNotFoundError:
         return [], 0
     except (OSError, bv._NotRegular):
-        raise Fatal([_finding("ledger-invalid", "the ledger is not a readable regular file",
-                              LEDGER)]) from None
+        raise Fatal([_finding(rule, f"{name} is not a readable regular file", rel)]) from None
     try:
         if os.fstat(fd).st_nlink != 1:
-            raise Fatal([_finding("ledger-invalid", "the ledger has more than one hard link",
-                                  LEDGER)])
+            raise Fatal([_finding(rule, f"{name} has more than one hard link", rel)])
         data = _read_all(fd, MAX_LEDGER_BYTES)
     except OSError:
-        raise Fatal([_finding("ledger-invalid", "the ledger could not be read",
-                              LEDGER)]) from None
+        raise Fatal([_finding(rule, f"{name} could not be read", rel)]) from None
     finally:
         os.close(fd)
     if data is None:
-        raise Fatal([_finding("ledger-invalid", "the ledger is too large", LEDGER)])
+        raise Fatal([_finding(rule, f"{name} is too large", rel)])
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         text = None
     lines = [] if text is None else text.split("\n")
     if text is None or (lines and lines[-1] != ""):
-        raise Fatal([_finding("ledger-invalid", "the ledger is not complete UTF-8 lines",
-                              LEDGER)])
+        raise Fatal([_finding(rule, f"{name} is not complete UTF-8 lines", rel)])
     records = []
     for n, line in enumerate(lines[:-1], 1):
         try:
@@ -1261,7 +1352,7 @@ def load_ledger(root: bv.VaultRoot) -> tuple[list[dict], int]:
         except (ValueError, RecursionError):
             record = None
         if not _valid_record(record):
-            raise Fatal([bv.Finding(LEDGER, n, "ledger-invalid", "not a valid ledger record")])
+            raise Fatal([bv.Finding(rel, n, rule, "not a valid ledger record")])
         records.append(record)
     return records, len(data)
 
@@ -1274,20 +1365,24 @@ def _ledger_line(record: dict) -> bytes:
     return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+class HoldsNotWritten(Exception):
+    """A receipt is in the ledger, but its copy in the hold memory could not be written."""
+
+
 class LedgerNotSynced(OSError):
     """The record is in the ledger, but _meta/ could not be synced afterwards."""
 
 
-def append_ledger(root: bv.VaultRoot, record: dict) -> None:
+def append_ledger(root: bv.VaultRoot, record: dict, rel: str = LEDGER) -> None:
     """Append one record as one line ending in a newline (O_APPEND|O_NOFOLLOW; writes
-    are repeated until the whole line is out), then fsync. The ledger must be a regular
-    file with one link. On a failed write the file is cut back to its old size, so no
-    partial line stays. Raises OSError; LedgerNotSynced when only the final sync of
-    _meta/ failed (the record was written)."""
+    are repeated until the whole line is out), then fsync. The ledger (or rel, the hold
+    memory) must be a regular file with one link. On a failed write the file is cut back
+    to its old size, so no partial line stays. Raises OSError; LedgerNotSynced when only
+    the final sync of _meta/ failed (the record was written)."""
     line = _ledger_line(record)
     dir_fd = _open_dirs(root, ["_meta"])
     try:
-        fd = os.open(LEDGER.rsplit("/", 1)[1], LEDGER_FLAGS, 0o644, dir_fd=dir_fd)
+        fd = os.open(rel.rsplit("/", 1)[1], LEDGER_FLAGS, 0o644, dir_fd=dir_fd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -1404,10 +1499,11 @@ class Loaded:
 class Publisher:
     def __init__(self, root: bv.VaultRoot, config: dict, records: list[dict], dry_run: bool,
                  *, ledger_bytes: int, approve_path: str | None = None,
-                 approved_by: str | None = None):
+                 approved_by: str | None = None, holds: list[dict] | None = None):
         self.root = root
         self.config = config
         self.records = records
+        self.hold_records = list(holds or [])  # _meta/publish-holds.jsonl, in order
         self.ledger_bytes = ledger_bytes
         self.dry_run = dry_run
         if dry_run:
@@ -1423,6 +1519,11 @@ class Publisher:
         self.unrecorded_ids: set[str] = set()
         self.unrecorded_events: set[str] = set()
         self.unbound_files: dict[str, list] = {}  # status: applied file -> rules ([]: valid)
+        # (proposal_id, proposal_sha256) of every orphan a --reconcile receipt resolved,
+        # and the orphans still unresolved: unbound applied records, valid unbound files.
+        self.reconciled: set[tuple] = set()
+        self.orphan_records: list[dict] = []
+        self.orphan_files: list[Loaded] = []
         self.rollback_problems: list = []  # set by record when a status write was undone
 
     # -- discovery ----------------------------------------------------------
@@ -1489,11 +1590,15 @@ class Publisher:
             return rules_of[item.rel]
 
         files = {_file_key(item.rel): item for item in loaded if item.raw is not None}
+        self.reconciled = {(r["proposal_id"], r["proposal_sha256"]) for r in self.records
+                           if RECONCILE_BOUND in r["rules"]
+                           or RECONCILE_SUPERSEDED in r["rules"]}
         for n, record in enumerate(self.records):
             if record["status"] != "applied":
                 continue
             item = files.get(_record_key(record))
             sha = record["proposal_sha256"]
+            reconciled = RECONCILE_BOUND in record["rules"]
             if item is not None and _sha256(item.raw) == sha:
                 ops = operations_of(item.text) if item.text is not None else None
                 if (item.data is None or item.data.get("status") != "applied"
@@ -1502,22 +1607,30 @@ class Publisher:
                         or ops is None or len(ops) != record["ops"]):
                     raise Fatal([_finding("ledger-invalid", "an applied ledger record does"
                                           " not match its proposal file", item.rel)])
-                if not rules(item):
+                # A human bound this record to these exact bytes (--reconcile): trusted
+                # even when the validator now finds something in the old proposal.
+                if reconciled or not rules(item):
                     self.bound.add((item.rel, sha))
                     self.trusted.add(n)
                     if record["proposal_id"] is not None:
                         self.applied_ids.add(record["proposal_id"])
                     self.applied_events.update(e["event_id"] for e in record["events"])
                     continue
+            if not reconciled and (record["proposal_id"], sha) in self.reconciled:
+                continue  # resolved by --reconcile: bound again elsewhere, or superseded
+            self.orphan_records.append(record)
             if record["proposal_id"] is not None:
                 self.unrecorded_ids.add(record["proposal_id"])
             self.unrecorded_events.update(e["event_id"] for e in record["events"])
         for item in loaded:
             if (item.data is None or item.data.get("status") != "applied"
-                    or (item.rel, _sha256(item.raw)) in self.bound):
+                    or (item.rel, _sha256(item.raw)) in self.bound
+                    or (_slug(item.data.get("proposal_id")), _sha256(item.raw))
+                    in self.reconciled):
                 continue
             self.unbound_files[item.rel] = rules(item)
             if not rules(item):
+                self.orphan_files.append(item)
                 self.unrecorded_ids.add(item.data["proposal_id"])
                 self.unrecorded_events.update(_event_ids(item.data))
 
@@ -1525,11 +1638,49 @@ class Publisher:
         return (data.get("proposal_id") in self.unrecorded_ids
                 or not self.unrecorded_events.isdisjoint(_event_ids(data)))
 
-    def was_held(self, rel: str, pid) -> bool:
-        """True when a held receipt exists for this proposal file or proposal_id."""
+    def integrity_holds(self, data: dict) -> list:
+        """The INTEGRITY holds of a proposal: it shares its proposal_id or a source event
+        with an applied record or file the ledger cannot vouch for."""
+        return [("hold-unrecorded-applied", None)] if self.unrecorded_overlap(data) else []
+
+    def memory_holds(self, item: Loaded, ops: list) -> list:
+        """REVIEWABLE holds from the hold memory, read from both the ledger and
+        _meta/publish-holds.jsonl (a hold either one still has is unresolved, so
+        deleting or editing a line of one of them does not lift it):
+
+        - hold-after-hold: this file or proposal_id was ever held (a revision of a held
+          proposal, even a byte-identical one, always needs a human);
+        - hold-overlaps-held: another proposal file's hold is unresolved and shares a
+          source event or a target file with this one (a renamed copy under a new
+          proposal_id, say). A hold whose events have all been applied is resolved."""
+        key, pid = _file_key(item.rel), item.data.get("proposal_id")
+        opened: dict[str, Hold] = {}
+        ever = False
+        for records in (self.records, self.hold_records):
+            open_, keys, pids = hold_memory(records)
+            ever = ever or key in keys or (isinstance(pid, str) and pid in pids)
+            for k, hold in open_.items():
+                if k != key and not (hold.events and hold.events <= self.applied_events):
+                    merged = opened.setdefault(k, Hold(k, hold.sha))
+                    merged.events |= hold.events
+                    merged.targets |= hold.targets
+        if ever:
+            return [("hold-after-hold", None)]
+        events, targets = set(_event_ids(item.data)), set(_target_refs(ops))
+        if any(h.events & events or h.targets & targets for h in opened.values()):
+            return [("hold-overlaps-held", None)]
+        return []
+
+    def held_shas(self, rel: str) -> set[str]:
+        """proposal_sha256 of the latest held receipt of this file in the ledger and in
+        the hold memory (an outcome for those bytes resolves the hold)."""
         key = _file_key(rel)
-        return any(r["status"] == "held" and (_record_key(r) == key or (
-            r["proposal_id"] is not None and r["proposal_id"] == pid)) for r in self.records)
+        out = set()
+        for records in (self.records, self.hold_records):
+            hold = hold_memory(records)[0].get(key)
+            if hold is not None and hold.sha is not None:
+                out.add(hold.sha)
+        return out
 
     def last_held_sha(self, rel: str) -> str | None:
         """proposal_sha256 of the newest held record for this proposal file."""
@@ -1538,6 +1689,93 @@ class Publisher:
             if _record_key(record) == key and record["status"] == "held":
                 return record.get("proposal_sha256")
         return None
+
+    # -- reconcile ----------------------------------------------------------
+
+    def reconcile(self, pid: str, supersede: bool,
+                  loaded: list[Loaded]) -> list[tuple[str, dict]]:
+        """(path shown, receipt) for every orphan of proposal_id pid: an applied record
+        no proposal file vouches for, or a valid status: applied file without an applied
+        record (the INTEGRITY hold hold-unrecorded-applied). Nothing is published.
+
+        Bind (the default): each orphaned applied record is bound to the status: applied
+        file with this proposal_id whose bytes hash to the record's proposal_sha256 (and
+        whose events and operation count are the record's), by a new applied receipt
+        for that file (reconciled-bound). Its proposal_id and events then count as
+        applied, so nothing sharing them is applied again.
+
+        Supersede: each orphan gets a held receipt (reconciled-superseded), so it stops
+        being an integrity hold and becomes a REVIEWABLE one: a proposal with this
+        proposal_id or sharing one of its events or targets is held for a human, never
+        applied or skipped on its own.
+
+        Raises UsageError (nothing recorded) for an unknown proposal_id, one without an
+        integrity hold, and, when binding, a receipt without a file of matching bytes or
+        an orphaned file without a receipt."""
+        records = [r for r in self.orphan_records if r["proposal_id"] == pid]
+        files = [i for i in self.orphan_files if i.data.get("proposal_id") == pid]
+        if not records and not files:
+            known = (any(r["proposal_id"] == pid for r in self.records)
+                     or any(i.data is not None and i.data.get("proposal_id") == pid
+                            for i in loaded))
+            raise UsageError("--reconcile: this proposal_id has no integrity hold (no"
+                             " orphaned applied record or file); nothing to reconcile"
+                             if known else "--reconcile: unknown proposal_id (no ledger"
+                             " record or proposal file has it)")
+        rules = [(RECONCILE_SUPERSEDED if supersede else RECONCILE_BOUND, None)]
+
+        def receipt(path: str, status: str, ops: int, events: list, sha: str,
+                    targets: list) -> tuple[str, dict]:
+            result = Result(path, status, pid, ops, list(rules), self.approved_by, events,
+                            sha, targets=targets)
+            return _shown(path), result.receipt()
+
+        out: list[tuple[str, dict]] = []
+        if supersede:
+            for r in records:
+                path = r["proposal_path"]
+                entry = Result(path or REDACTED, "held", pid, r["ops"], list(rules),
+                               self.approved_by, r["events"], r["proposal_sha256"]).receipt()
+                entry["proposal_path"] = path
+                entry.pop("proposal_ref", None)
+                if path is None and r.get("proposal_ref") is not None:
+                    entry["proposal_ref"] = r["proposal_ref"]
+                out.append((path or REDACTED, entry))
+            for item in files:
+                ops = operations_of(item.text)
+                out.append(receipt(item.rel, "held", len(ops), recorded_events(item.data),
+                                   _sha256(item.raw), _target_refs(ops)))
+            return out
+        if not records:
+            raise UsageError("--reconcile: no applied record has this proposal_id, so"
+                             " nothing says which bytes were applied; check the"
+                             " status: applied file and use --supersede")
+        matched: set[str] = set()
+        for r in records:
+            match = None
+            for item in loaded:
+                ops = operations_of(item.text) if item.text is not None else None
+                if (item.raw is not None and item.data is not None
+                        and item.data.get("status") == "applied"
+                        and item.data.get("proposal_id") == pid
+                        and _sha256(item.raw) == r["proposal_sha256"]
+                        and recorded_events(item.data) == r["events"]
+                        and ops is not None and len(ops) == r["ops"]):
+                    match = item
+                    break
+            if match is None:
+                raise UsageError("--reconcile: hash mismatch: no status: applied proposal"
+                                 " file holds the bytes the applied record says were"
+                                 " applied; nothing bound (use --supersede to mark it"
+                                 " superseded)")
+            if match.rel not in matched:
+                matched.add(match.rel)
+                out.append(receipt(match.rel, "applied", r["ops"], r["events"],
+                                   r["proposal_sha256"], []))
+        if any(item.rel not in matched for item in files):
+            raise UsageError("--reconcile: a status: applied file with this proposal_id"
+                             " matches no applied record; nothing bound (use --supersede)")
+        return out
 
     # -- one proposal -------------------------------------------------------
 
@@ -1549,6 +1787,7 @@ class Publisher:
             result.events = recorded_events(item.data)
             ops = operations_of(item.text)
             result.ops = len(ops) if ops is not None else 0
+            result.targets = _target_refs(ops)
         if item.rules:
             result.rules = item.rules
             return result
@@ -1587,11 +1826,12 @@ class Publisher:
             raise Outcome("invalid", [("status-line", None)])
         if data.get("status") == "held" and not approved:
             raise Outcome("held", holds or [("awaiting-approval", None)])
-        if not holds and not approved and self.was_held(item.rel, pid):
-            # Held once: a changed copy (status set back to pending, say) is held again,
-            # never applied without a human.
-            holds.append(("hold-after-hold", None))
-        if holds and not approved:
+        if not holds and not approved:
+            # Held once, or overlapping a held proposal: a changed copy (status set back
+            # to pending, a new name or proposal_id) is held again, never applied
+            # without a human.
+            holds = self.memory_holds(item, operations_of(item.text))
+        if holds if not approved else _unapprovable(holds):
             raise Outcome("held", holds)
         result.status = "applied"
         # The final proposal digest and the timestamp have fixed encoded widths.
@@ -1612,8 +1852,7 @@ class Publisher:
         self.check_sources(item.data)
         plan = self.plan(ops)
         holds = _hold_reasons(item.data, ops, claim_levels(item.text), config["approval"])
-        if self.unrecorded_overlap(item.data):
-            holds.append(("hold-unrecorded-applied", None))
+        holds += self.integrity_holds(item.data)
         return plan, holds
 
     def check_sources(self, data: dict) -> None:
@@ -1677,7 +1916,7 @@ class Publisher:
         except Fatal as f:
             raise Outcome("invalid", [(x.rule, None) for x in f.findings]) from None
         plan, holds = self.checks(item, config)
-        if holds and not approved:
+        if holds if not approved else _unapprovable(holds):
             raise Outcome("held", holds)
         applied = with_status(item.text, "applied").encode("utf-8")
         categories = sorted({t.split("/", 1)[0] for t in plan
@@ -1727,6 +1966,9 @@ class Publisher:
             if result.proposal_id is not None:
                 self.applied_ids.add(result.proposal_id)
             self.applied_events.update(_event_ids(item.data or {}))
+        if (result.status != "held" and result.sha is not None
+                and result.sha in self.held_shas(result.path)):
+            result.held_sha = result.sha  # the outcome of the unchanged held version
         entry = result.receipt()
         rules = entry["rules"]
         key = _file_key(result.path)
@@ -1757,20 +1999,40 @@ class Publisher:
                 and last["status"] == result.status and last["rules"] == rules):
             return  # the same result for the same bytes, and the status line as before
         self.ledger_bytes += self.receipt_size(entry)
+        self.append(entry)
+
+    def append(self, entry: dict) -> None:
+        """Append a receipt to the ledger and, when it holds a proposal or resolves a
+        hold, to the hold memory too (after the ledger, so an applied change always has
+        its receipt first). Raises OSError, LedgerNotSynced or HoldsNotWritten."""
+        hold = entry["status"] == "held" or "held_sha256" in entry
         if self.dry_run:
             self.records.append(entry)  # Later revisions inherit holds within this preview.
+            if hold:
+                self.hold_records.append(entry)
             return
-        if result.status == "applied":
+        if entry["status"] == "applied":
             self.trusted.add(len(self.records))  # this run's own, verified commit
         try:
             append_ledger(self.root, entry)
         except LedgerNotSynced:
             self.records.append(entry)  # it is in the file, only its durability is unsure
+            if hold:
+                self.append_hold(entry)
             raise
         except BaseException:
             self.trusted.discard(len(self.records))
             raise
         self.records.append(entry)
+        if hold:
+            self.append_hold(entry)
+
+    def append_hold(self, entry: dict) -> None:
+        try:
+            append_ledger(self.root, entry, HOLDS)
+        except OSError as e:  # LedgerNotSynced included: stop and let a human look
+            raise HoldsNotWritten(_errno_name(e)) from None
+        self.hold_records.append(entry)
 
     def write_receipts(self) -> None:
         """Regenerate intake/RECEIPTS.md (when the config lists it). Raises Outcome or
@@ -1814,6 +2076,11 @@ def _check_approval(publisher: Publisher, loaded: list[Loaded], args) -> None:
         raise UsageError("the proposal changed since it was held (or has no hold receipt);"
                          " run the publisher without --approve to hold it again, then"
                          " review and approve that version")
+    if publisher.integrity_holds(item.data):
+        raise UsageError("this proposal has an integrity hold (hold-unrecorded-applied),"
+                         " which --approve never clears: the change may already be"
+                         " applied. Check the ledger and resolve the orphaned applied"
+                         " record or file with --reconcile <its proposal_id> first")
     publisher.approve_path = item.rel
 
 
@@ -1844,9 +2111,11 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
             config = load_policy(root)
             records, ledger_bytes = load_ledger(root)
             publisher = Publisher(root, config, records, args.dry_run, ledger_bytes=ledger_bytes,
-                                  approved_by=args.approved_by)
+                                  approved_by=args.approved_by, holds=load_holds(root))
             everything = [publisher.load(rel, kind) for rel, kind in publisher.candidates()]
             publisher.note_applied_files(everything)
+            if args.reconcile is not None:
+                return _reconcile(publisher, everything, args)
             chosen = {rel for rel, _ in _selected([(i.rel, "") for i in everything],
                                                   args.proposal)}
             loaded = [i for i in everything if i.rel in chosen]
@@ -1855,6 +2124,44 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
             return _run(publisher, loaded, args.dry_run)
         finally:
             os.close(lock_fd)
+
+
+def _reconcile(publisher: Publisher, loaded: list[Loaded], args):
+    """--reconcile: record the receipts Publisher.reconcile plans (all or none fit the
+    ledger), then regenerate intake/RECEIPTS.md. Writes no proposal and no note."""
+    planned = publisher.reconcile(args.reconcile, args.supersede, loaded)
+    results: list[Result] = []
+    findings: list[bv.Finding] = []
+    if publisher.ledger_bytes + sum(len(_ledger_line(e)) for _, e in planned) > MAX_LEDGER_BYTES:
+        return results, [_problem("ledger-full", "the reconcile receipts would exceed the"
+                                  " ledger size limit; nothing recorded", LEDGER)]
+    for path, entry in planned:
+        try:
+            publisher.ledger_bytes += len(_ledger_line(entry))
+            publisher.append(entry)
+        except HoldsNotWritten as e:
+            findings.append(_problem("holds-write-failed", "the receipt is in the ledger,"
+                                     f" but its copy could not be added to {HOLDS} ({e})",
+                                     HOLDS))
+        except LedgerNotSynced as e:
+            findings.append(_problem("ledger-sync-failed", "the receipt was written to the"
+                                     " ledger, but _meta/ could not be synced"
+                                     f" ({_errno_name(e)}); run again to confirm it", LEDGER))
+        except OSError as e:
+            findings.append(_problem("ledger-write-failed", "the receipt could not be"
+                                     f" written to the ledger ({_errno_name(e)})", LEDGER))
+            return results, findings
+        results.append(Result(path, entry["status"], entry["proposal_id"], entry["ops"],
+                              [(rule, None) for rule in entry["rules"]], entry["approved_by"]))
+        if findings:
+            return results, findings
+    if not args.dry_run:
+        try:
+            publisher.write_receipts()
+        except (OSError, Outcome, RollbackFailed):
+            findings.append(_problem("receipts-failed", "intake/RECEIPTS.md could not be"
+                                     " written; the ledger has every receipt", RECEIPTS))
+    return results, findings
 
 
 ROLLBACK_MESSAGES = {
@@ -1891,6 +2198,10 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
             results.append(Result(item.rel, "apply_failed", rules=[("rollback-failed", None)]))
             findings += rollback_findings(e.problems)
             return results, findings  # the vault is not known to be consistent: stop
+        except HoldsNotWritten as e:
+            findings.append(_problem("holds-write-failed", "the receipt is in the ledger, but"
+                                     f" its copy could not be added to {HOLDS} ({e}); the"
+                                     " ledger still keeps the hold", HOLDS))
         except LedgerNotSynced as e:
             findings.append(_problem("ledger-sync-failed", "the receipt was written to the"
                                      f" ledger, but _meta/ could not be synced"
@@ -1945,7 +2256,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     parser.add_argument("--approve", metavar="PROPOSAL_ID",
                         help="apply this held proposal (needs --approved-by)")
-    parser.add_argument("--approved-by", metavar="SLUG", help="who approved it")
+    parser.add_argument("--approved-by", metavar="SLUG",
+                        help="who approved it (or reconciled it)")
+    parser.add_argument("--reconcile", metavar="PROPOSAL_ID",
+                        help="resolve the integrity hold of an orphaned applied record or"
+                             " file: bind it to its proposal file (needs --approved-by);"
+                             " publishes nothing")
+    parser.add_argument("--supersede", action="store_true",
+                        help="with --reconcile: mark the orphan superseded instead of"
+                             " binding it (anything overlapping it is then held for a human)")
     return parser
 
 
@@ -1974,7 +2293,16 @@ def _main(argv) -> int:
     findings: list[bv.Finding] = []
     results: list[Result] = []
     try:
-        if (args.approve is None) != (args.approved_by is None):
+        if args.reconcile is not None:
+            if args.approve is not None or args.proposal:
+                raise UsageError("--reconcile goes without --approve and --proposal")
+            if args.approved_by is None:
+                raise UsageError("--reconcile needs --approved-by")
+            if _slug(args.reconcile) is None or _slug(args.approved_by) is None:
+                raise UsageError("--reconcile and --approved-by take a slug")
+        elif args.supersede:
+            raise UsageError("--supersede goes with --reconcile")
+        elif (args.approve is None) != (args.approved_by is None):
             raise UsageError("--approve and --approved-by go together")
         if args.approve is not None and (_slug(args.approve) is None
                                          or _slug(args.approved_by) is None):
@@ -2006,6 +2334,10 @@ def _main(argv) -> int:
         summary = "refused, nothing published"
     elif findings:
         summary = (summary or "nothing done") + "; then stopped, see the findings above"
+    if args.reconcile is not None and not findings:
+        summary = (f"reconciled, {len(results)} receipt(s) recorded"
+                   f" ({RECONCILE_SUPERSEDED if args.supersede else RECONCILE_BOUND});"
+                   " nothing published")
     prefix = "dry run: " if args.dry_run else ""
     bv._emit(f"brain_publish: {prefix}{summary or 'nothing to do'}", sys.stderr)
     return code

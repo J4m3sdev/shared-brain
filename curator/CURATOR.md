@@ -148,7 +148,8 @@ is its commit marker; never edit it yourself.
   with `python3 tools/brain_publish.py --vault <vault> --proposal <file> --approve
   <proposal_id> --approved-by <slug>`; every other check still runs. The approval covers
   the bytes that were held, so do not edit a held proposal: a changed one is held again
-  and needs a new review. You do nothing.
+  and needs a new review. Do not copy, rename or re-number it either: any proposal that
+  shares its source events or target files is held until it is resolved. You do nothing.
 - `rejected`: the receipt says why: `stale_hash` (a source or target changed since you
   hashed it), `invalid` (a validator finding, or `index-target`), `skipped_duplicate` (the
   events were already applied), `audit_failed` or `apply_failed` (for example `old_text`

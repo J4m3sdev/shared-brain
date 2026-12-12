@@ -12,7 +12,7 @@ The vault repository is separate from your checkout of shared-brain itself: the 
 
 The same rule as for any sync applies (see [setup-obsidian-sync.md](setup-obsidian-sync.md#roles-one-publisher-many-create-only-writers)): **one machine owns canonical writes.**
 
-- The **publisher machine** runs the curator and `tools/brain_publish.py`, and is the only machine that commits proposals, canonical notes, `_index/`, `_meta/publish-ledger.jsonl` and `intake/RECEIPTS.md`.
+- The **publisher machine** runs the curator and `tools/brain_publish.py`, and is the only machine that commits proposals, canonical notes, `_index/`, `_meta/publish-ledger.jsonl`, `_meta/publish-holds.jsonl` and `intake/RECEIPTS.md`.
 - **Agent machines** only commit new intake notes, written with `tools/brain_new_intake.py`. Give each distinct event a fresh UUID. When retrying one event, reuse its date, ID, agent and content.
 
 ## Set it up

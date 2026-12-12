@@ -28,7 +28,7 @@ EID = "0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f"
 EID2 = "1f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f"
 PROJECT = "projects/example-acme-website.md"
 MARK = "zqxmarker"
-BOOKKEEPING = {bp.LEDGER, bp.RECEIPTS}
+BOOKKEEPING = {bp.LEDGER, bp.RECEIPTS, bp.HOLDS}
 POSIX = os.name != "nt"
 NOTE = ("---\ntitle: Acme launch plan\ndate: 2026-01-16\ntype: project\ncategory: projects\n"
         "---\n\n# Acme launch plan\n\nLaunch steps for `www.example.test`. " + MARK + "\n")
@@ -474,10 +474,18 @@ class DryRunTests(Vault):
 
     def test_preview_does_not_apply_held_edits(self):
         first = self.proposal("acme-first", [REPLACE], mode="review_hold")
-        second = self.proposal("acme-second", [APPEND], events=(EID2,))
+        create = {"op": "create_file", "path": "projects/new.md", "content": NOTE}
+        second = self.proposal("acme-second", [create], events=(EID2,))
+        # The same target as the held proposal, but no shared event: held until that
+        # hold is resolved.
+        eid3 = EID.replace("0f8c", "2f8c")
+        self.write("intake/" + INTAKE_NAME.replace(EID, eid3), self.intake.replace(EID, eid3))
+        third = self.proposal("acme-third", [APPEND], events=(eid3,))
         preview = self.results("--dry-run")[1]
         self.assertEqual(preview[first]["status"], "held")
         self.assertEqual(preview[second]["status"], "applied")
+        self.assertEqual((preview[third]["status"], preview[third]["findings"]),
+                         ("held", [{"rule": "hold-overlaps-held", "op": None}]))
         self.assertEqual(self.results()[1], preview)
 
     def test_preview_catches_competing_creates(self):
