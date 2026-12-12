@@ -1,6 +1,6 @@
 # shared-brain vault
 
-This folder is a shared memory for people and AI agents. Copy it, open it in Obsidian (or any Markdown editor), and sync it between machines.
+This folder is a shared memory for people and AI agents. Copy it, open it in Obsidian (or any Markdown editor), and sync it between machines: with Obsidian Sync (recommended, `docs/setup-obsidian-sync.md` in the shared-brain repo) or a private git remote (`docs/setup-git-sync.md`). Only one machine runs the publisher; the others only create intake notes.
 
 - Start with [[START HERE]].
 - Agents follow [[AGENTS]].

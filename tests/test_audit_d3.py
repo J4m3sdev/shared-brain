@@ -192,7 +192,7 @@ class ReservedTargetTests(unittest.TestCase):
             found = validate_single_file(os.path.join(root, "intake", "proposals",
                                                       PROPOSAL_NAME))
             paths = {f.path for f in found if f.rule == "config-missing"}
-            self.assertEqual(paths, {Path(root, "_meta/publisher-config.json").as_posix()})
+            self.assertEqual(paths, {"_meta/publisher-config.json"})  # vault-relative
 
 
 # ---------------------------------------------------------------- item 3

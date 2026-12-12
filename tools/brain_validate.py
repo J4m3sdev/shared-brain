@@ -10,8 +10,10 @@ privacy pattern table that other tools can import.
 from __future__ import annotations
 
 import argparse
+import bisect
 import errno
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -45,20 +47,47 @@ class Finding:
 
     def format(self) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
-        return (f"{safe_text(self.path)}:{self.line}: [{self.rule}] "
+        return (f"{shown_path(self.path)}:{self.line}: [{self.rule}] "
                 f"{prefix}{safe_text(self.message, None)}")
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        out["path"] = safe_text(self.path)
+        out["path"] = shown_path(self.path)
         out["message"] = safe_text(self.message, None)
         return out
+
+
+REDACTED = "(redacted)"
+
+
+def shown_path(path: str) -> str:
+    """A finding's path for output: as is (escaped), unless it matches a privacy pattern
+    (private_name, the one check for every emitted value); then only its folder, if that
+    is clean, and (redacted) for the rest."""
+    if not private_name(path):
+        return safe_text(path)
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    return (safe_text(folder) + "/" if folder and not private_name(folder) else "") + REDACTED
+
+
+def shown_arg(path) -> str:
+    """A command-line path for a message: as given (escaped) when private_name finds
+    nothing in it, else only its last part after '.../' ((redacted) when that matches
+    too), so a home folder such as /Users/<name> is never echoed."""
+    path = os.fspath(path)
+    if not private_name(path):
+        return safe_text(path)
+    base = os.path.basename(os.path.normpath(path))
+    return ".../" + (safe_text(base) if base and not private_name(base) else REDACTED)
 
 
 _UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 MAX_FILE_BYTES = 1024 * 1024  # 1 MiB: larger files are reported and never read in full
 MAX_LINE_CHARS = 20000  # longer lines are reported and skipped by every regex pass
+# Overlap of the pieces a long line is scanned in (scan_privacy(windows=True)); longer
+# than any bounded pattern match (a 31-label hostname is the longest).
+WINDOW_OVERLAP = 4096
 
 
 def safe_text(text: str, limit: int | None = 200) -> str:
@@ -770,28 +799,107 @@ PRIVACY_PATTERNS: tuple[PrivacyPattern, ...] = (
 _EMPHASIS_EDGE_RE = re.compile(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])")
 
 
-def scan_privacy(text: str) -> list[tuple[int, str]]:
+def _line_pieces(line: str) -> list[str]:
+    """line, or for a line longer than MAX_LINE_CHARS, overlapping pieces of it (the
+    overlap is longer than any bounded pattern match), so no part is left unscanned."""
+    if len(line) <= MAX_LINE_CHARS:
+        return [line]
+    step = MAX_LINE_CHARS - WINDOW_OVERLAP
+    return [line[start:start + MAX_LINE_CHARS]
+            for start in range(0, len(line) - WINDOW_OVERLAP, step)]
+
+
+def scan_privacy(text: str, windows: bool = False) -> list[tuple[int, str]]:
     """Return sorted, unique (line, pattern_name) hits; lines are 1-based.
 
     Only intake notes and proposals are scanned. Notes in the canonical vault
     folders are intentionally not scanned: they are written by the publisher from
     proposals that were already scanned, and humans may edit them directly.
+
+    A line longer than MAX_LINE_CHARS is skipped (the validator reports it as
+    line-too-long, an error) unless windows is set: then it is scanned in overlapping
+    pieces. Every caller that uses the result to decide whether a value may be shown or
+    written sets windows, so a long value is never passed unscanned.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     hits = set()
-    for ln, line in enumerate(text.split("\n"), 1):
-        if len(line) > MAX_LINE_CHARS:
+    for ln, whole in enumerate(text.split("\n"), 1):
+        if len(whole) > MAX_LINE_CHARS and not windows:
             continue  # reported as line-too-long; never run patterns on it
-        # Markdown emphasis (_x_, __x__) would defeat patterns that end at a word
-        # boundary, so also scan the line with edge underscores blanked. Inner
-        # underscores (DB_PASSWORD, sk_live_) stay.
-        variants = [line]
-        if "_" in line:
-            variants.append(_EMPHASIS_EDGE_RE.sub(" ", line))
-        for pattern in PRIVACY_PATTERNS:
-            if any(pattern.regex.search(v) for v in variants):
-                hits.add((ln, pattern.name))
+        for line in _line_pieces(whole):
+            hits.update((ln, name) for name in _line_hits(line))
     return sorted(hits)
+
+
+def _line_hits(line: str) -> set[str]:
+    # Markdown emphasis (_x_, __x__) would defeat patterns that end at a word
+    # boundary, so also scan the line with edge underscores blanked. Inner
+    # underscores (DB_PASSWORD, sk_live_) stay.
+    variants = [line]
+    if "_" in line:
+        variants.append(_EMPHASIS_EDGE_RE.sub(" ", line))
+    return {pattern.name for pattern in PRIVACY_PATTERNS
+            if any(pattern.regex.search(v) for v in variants)}
+
+
+MAX_NAME_CHARS = 1024  # the longest path the validator accepts (MAX_PATH_BYTES)
+# Patterns tried again right after each separator of a name: the key and token ones,
+# whose start excludes a preceding '-' or '_' only because those are key characters.
+# Addresses, host names, emails and home paths take a separator as part of the match,
+# so the whole-name scan already finds them (a suffix would only find false ones).
+_TOKEN_PATTERNS = tuple(
+    p for p in PRIVACY_PATTERNS
+    if isinstance(p.regex, re.Pattern) and p.name not in {
+        "ipv4-address", "ipv6-address", "mac-address", "private-hostname", "email-address",
+        "home-path"})
+_NAME_SEP_RE = re.compile(r"[-_./\\\s|]")
+# A MAC address at the start of a name part: unlike the text pattern, it may follow a
+# '-' (a dated file name or a prefixed slug) and be followed by any separator.
+_NAME_MAC_RE = re.compile(r"[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}(?![0-9a-z])",
+                          re.IGNORECASE)
+
+
+def _any_case(regex):
+    return (re.compile(regex.pattern, regex.flags | re.IGNORECASE)
+            if isinstance(regex, re.Pattern) else regex)
+
+
+_ANY_CASE = tuple((p.name, _any_case(p.regex)) for p in PRIVACY_PATTERNS)
+_ANY_CASE_TOKENS = tuple((p.name, _any_case(p.regex)) for p in _TOKEN_PATTERNS)
+
+
+def name_privacy_hits(value: str, any_case: bool = False) -> set[str]:
+    """Names of the privacy patterns that match a short value (a file name, path or
+    slug) as a whole, or (_TOKEN_PATTERNS, and a MAC address) right after any
+    separator ('-', '_', '.', '/', '\\', '|' or whitespace). The second part finds a
+    key-shaped value glued to a name, such as a key or a MAC address after the '-' of a
+    dated file name, that a pattern needing a token start would miss in the whole
+    string. any_case also tries every pattern ignoring case (for a lowercase slug)."""
+    hits = {name for _, name in scan_privacy(value, windows=True)}
+    if value[-3:].lower() == ".md":  # a host name right before .md is still one
+        hits.update(name for _, name in scan_privacy(value[:-3], windows=True))
+    if any_case:
+        hits.update(name for name, regex in _ANY_CASE if regex.search(value))
+    tokens = (_ANY_CASE_TOKENS if any_case
+              else tuple((p.name, p.regex) for p in _TOKEN_PATTERNS))
+    starts = [0] + [m.end() for m in _NAME_SEP_RE.finditer(value)]
+    for start in starts:
+        rest = value[start:]
+        if _NAME_MAC_RE.match(rest):
+            hits.add("mac-address")
+        if start:
+            hits.update(name for name, regex in tokens if regex.match(rest))
+    return hits
+
+
+def private_name(value) -> bool:
+    """True when a value must never be shown or recorded as is: it is not a string, it
+    is longer than MAX_NAME_CHARS (never trusted unscanned), or name_privacy_hits finds
+    something in it. The one check for every value bound for output, the ledger,
+    receipts or an index."""
+    if not isinstance(value, str) or len(value) > MAX_NAME_CHARS:
+        return True
+    return bool(name_privacy_hits(value))
 
 
 # --------------------------------------------------------------------------
@@ -1004,7 +1112,35 @@ def _ambiguous_fence_findings(path: str, body: str, body_line: int, severity: st
 _ATX_RE = re.compile(r"^ {0,3}(#{1,6})(?=[ \t]|$)(.*)$")
 _ATX_CLOSING_RE = re.compile(r"^(.*?)(?:(?:^|[ \t]+)#+)?$")
 _SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_CONTAINER_HEADING_RE = re.compile(r"^[ \t]*(?:>[ \t]?|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)+")
+# One or more blockquote or list markers at the start of a line, each after any
+# indentation (so a nested '>   > ' quote counts as two), and the spaces after them.
+_CONTAINER_HEADING_RE = re.compile(
+    r"^(?:[ \t]*(?:>|(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)))+[ \t]*")
+# CommonMark backslash escapes (ASCII punctuation) and entity or numeric references.
+_INLINE_ESCAPE_RE = re.compile(
+    r"\\([!-/:-@\[-`{-~])|&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+
+
+def heading_text(title: str) -> str:
+    """A heading title as a renderer shows it: backslash escapes and entity references
+    (&amp;, &#38;, &#x26;) decoded, whitespace runs collapsed to one space."""
+    def decode(m: re.Match) -> str:
+        return m.group(1) if m.group(1) is not None else html.unescape(m.group())
+    return " ".join(_INLINE_ESCAPE_RE.sub(decode, title).split())
+
+
+# Link syntax in a heading: [text](destination), [text][label], <autolink>; the text is
+# what a reader sees.
+_HEADING_LINK_RE = re.compile(r"\]\((?:[^()]|\([^()]*\))*\)|\]\[[^\]]*\]|[\[\]<>]")
+
+
+def heading_key(title: str) -> str:
+    """The key two headings must not share: heading_text without link syntax (a link
+    or autolink counts as its text) and without emphasis or code markers ('*', '_',
+    '`', '~'), case-folded, so 'Claims &amp; Provenance', 'Claims \\& Provenance',
+    '*claims* & provenance' and '[Claims & Provenance](guide)' are all one heading."""
+    text = _HEADING_LINK_RE.sub("", heading_text(title))
+    return " ".join(re.sub(r"[*_`~]", "", text).casefold().split())
 
 
 def atx_heading(line: str) -> tuple[int, str] | None:
@@ -1021,14 +1157,35 @@ def atx_heading(line: str) -> tuple[int, str] | None:
 
 def _heading_shape_findings(path: str, body: str, body_line: int) -> list[Finding]:
     """Headings a renderer shows that the section parser would not split on: Setext
-    headings (text underlined with '=' or '-') and level 1 or 2 headings inside a list
-    item or blockquote. They are rejected, never guessed at."""
+    headings (text underlined with '=' or '-') and headings of any level inside a list
+    item or blockquote (an indented line after a list item counts as inside it). They
+    are rejected, never guessed at."""
     lines = body.split("\n")
     code = _code_lines(lines)
     findings = []
+    in_list, prev_blank = False, True
+    contents: list[str | None] = []  # each line inside its containers (None: code)
     for i, line in enumerate(lines):
         if code[i]:
+            in_list, prev_blank = False, False
+            contents.append(None)
             continue
+        m = _CONTAINER_HEADING_RE.match(line)
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if m:
+            content = line[m.end():]  # after quote or list markers
+        elif in_list and indent >= 1 and not _is_blank(line):
+            # A continuation line of a list item: any indentation may put it inside the
+            # item (two columns do after '- '), so it is read as the item's content.
+            content = line.lstrip(" \t")
+        else:
+            content = None  # an ordinary line
+        if _is_blank(line):
+            prev_blank = True
+        else:
+            in_list, prev_blank = _list_step(in_list, line, prev_blank), False
+        contents.append(content)
         prev = lines[i - 1] if i else ""
         if (_SETEXT_RE.match(line) and i and not code[i - 1] and not _is_blank(prev)
                 and atx_heading(prev) is None):
@@ -1036,12 +1193,24 @@ def _heading_shape_findings(path: str, body: str, body_line: int) -> list[Findin
                                     "a line of '=' or '-' under text is a heading; use"
                                     " '## ' headings (or a blank line before a rule)"))
             continue
-        m = _CONTAINER_HEADING_RE.match(line)
-        nested = atx_heading(line[m.end():]) if m and m.end() else None
-        if nested is not None and nested[0] <= 2:
+        if content is None:
+            continue
+        # An underline inside a container needs text right above it in the same kind
+        # of container (a quote line, or a list item's text); a line that opens a new
+        # list item never underlines the one before.
+        before = contents[i - 1] if i else None
+        new_item = bool(m) and re.search(r"[-*+]|[0-9][.)]", line[:m.end()]) is not None
+        if (not new_item and _SETEXT_RE.match(content) and before is not None
+                and not _is_blank(before)
+                and atx_heading(before) is None and not _SETEXT_RE.match(before)):
+            findings.append(Finding(path, body_line + i, "setext-heading",
+                                    "a line of '=' or '-' under text inside a list item or"
+                                    " quote is a heading; use '## ' headings"))
+            continue
+        if atx_heading(content) is not None:
             findings.append(Finding(path, body_line + i, "ambiguous-heading",
-                                    "a '#' or '##' heading inside a list item or quote; put"
-                                    " section headings at the start of a line"))
+                                    "a heading inside a list item or quote; put headings at"
+                                    " the start of a line"))
     return findings
 
 
@@ -1050,11 +1219,14 @@ def _sections(lines: list[str], offset: int) -> tuple[
 ]:
     """Split Markdown into level 2 sections at CommonMark ATX headings (see
     atx_heading), ignoring headings inside fences; a level 1 heading ends a section.
+    Titles are as rendered (heading_text: escapes and entities decoded), and a heading
+    whose heading_key (also ignoring case and emphasis) was seen before is a duplicate.
 
     Returns ({title: (heading_line, content_lines)}, [(line, duplicate_title)]).
     """
     sections: dict[str, tuple[int, list[str]]] = {}
     duplicates: list[tuple[int, str]] = []
+    keys: set[str] = set()
     current = None
     in_fence = _fence_flags(lines)
     for i, line in enumerate(lines):
@@ -1063,10 +1235,11 @@ def _sections(lines: list[str], offset: int) -> tuple[
         if heading is not None and heading[0] <= 2:
             current = None
             if heading[0] == 2:
-                title = heading[1]
-                if title in sections:
+                title, key = heading_text(heading[1]), heading_key(heading[1])
+                if key in keys:
                     duplicates.append((ln, title))
                 else:
+                    keys.add(key)
                     sections[title] = (ln, [])
                     current = title
             continue
@@ -1093,9 +1266,10 @@ def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[
     comment this validator did not see open), html-block for anything else; and
     obsidian-comment for '%%'.
 
-    `Code spans` and autolinks are masked first. A span may continue on the next line of
-    a paragraph, so after a line with an unmatched backtick run the rest of that
-    paragraph is checked without masking code spans."""
+    `Code spans` and autolinks are masked first (_mask_spans: left to right, links
+    after a real '[' opener). A span, a link's text or its title may continue on the
+    next line of a paragraph, so after a line with an unmatched backtick run or an
+    ambiguous link the rest of that paragraph is checked without masking code spans."""
     lines = body.split("\n")
     findings: list[Finding] = []
     trust_spans = True
@@ -1103,8 +1277,8 @@ def _html_findings(path: str, body: str, body_line: int, severity: str) -> list[
         if is_code or _is_blank(line):
             trust_spans = True
             continue
-        masked = _mask_markup_line(line) if trust_spans else line
-        trust_spans = trust_spans and "`" not in masked
+        masked, ambiguous = _mask_markup_line(line) if trust_spans else (line, True)
+        trust_spans = trust_spans and not ambiguous and "`" not in masked
         if "%%" in masked:
             findings.append(Finding(path, body_line + i, "obsidian-comment",
                                     "Obsidian %% comments are not allowed here; they hide"
@@ -1179,9 +1353,11 @@ DIR_FD_WALK = (hasattr(os, "O_NOFOLLOW") and {os.open, os.stat} <= os.supports_d
 def _split_root(path: str) -> tuple[str, str]:
     """(parent, name) of a folder argument. Trailing separators and "/." are dropped so
     the folder itself is always the last component, the one opened with O_NOFOLLOW. A
-    path made only of "." and ".." is taken from the (physical) working folder; any
-    other ".." is refused (ValueError), since the folder it names lexically and the one
-    the system would open can differ when a symlink is on the way."""
+    path made only of "." and ".." is taken from the (physical) working folder, and
+    leading ".." segments (such as "../vault") are left to the system, which resolves
+    them from the physical working folder too; a ".." after a folder name is refused
+    (ValueError), since the folder it names lexically and the one the system would
+    open can differ when a symlink is on the way."""
     seps = "/" + os.sep + (os.altsep or "")
     trimmed = path
     while True:
@@ -1192,10 +1368,11 @@ def _split_root(path: str) -> tuple[str, str]:
             continue
         break
     segments = [s for s in re.split(r"[\\/]", trimmed) if s]
-    if segments and all(s in (".", "..") for s in segments):
+    named = [i for i, s in enumerate(segments) if s not in (".", "..")]
+    if segments and not named:
         head, tail = os.path.split(os.path.abspath(trimmed))
-    elif ".." in segments:
-        raise ValueError("'..' in a folder argument")
+    elif named and ".." in segments[named[0]:]:
+        raise ValueError("'..' after a folder name in a folder argument")
     if not tail or tail in (".", ".."):
         raise ValueError("not a folder name")
     return head or os.curdir, tail
@@ -1824,14 +2001,17 @@ def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> l
     return []
 
 
-_MARKER_CODE_RE = re.compile(r"^[ \t]*(?:(?:>|[-*+]|[0-9]{1,9}[.)])[ \t]*)*"
-                             r"(?:>|[-*+]|[0-9]{1,9}[.)])( {5,}|[ ]*\t)\S")
+# Matched on the line with tabs expanded to 4-column stops (CommonMark), so a marker
+# followed by any mix of tabs and spaces reaching 5+ columns is caught, and '-<tab>x'
+# (3 columns) is not.
+_MARKER_CODE_RE = re.compile(r"^ *(?:(?:>|[-*+]|[0-9]{1,9}[.)]) *)*"
+                             r"(?:>|[-*+]|[0-9]{1,9}[.)]) {5,}\S")
 
 
 def _list_code_starts(lines: list[str], code: list[bool]) -> list[bool]:
     """True where a line, outside any code, may be an indented code block inside a list
-    item or blockquote: a list or quote marker followed by 5+ spaces (or a tab) before
-    the text, or a line indented 6+ columns while a list may be open (after a blank
+    item or blockquote: a list or quote marker followed by 5+ columns of spaces and
+    tabs before the text, or a line indented 6+ columns while a list may be open (after a blank
     line, an empty item or a heading in an item alike). The real threshold is the item's
     content column plus 4; 6 is the lowest it can be, so this errs toward reporting."""
     starts = [False] * len(lines)
@@ -1845,7 +2025,7 @@ def _list_code_starts(lines: list[str], code: list[bool]) -> list[bool]:
             continue
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
-        starts[k] = (in_list and indent >= 6) or bool(_MARKER_CODE_RE.match(line))
+        starts[k] = (in_list and indent >= 6) or bool(_MARKER_CODE_RE.match(expanded))
         in_list, prev_blank = _list_step(in_list, line, prev_blank), False
     return starts
 
@@ -2087,6 +2267,15 @@ def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
 
     body_lines = body.split("\n")
     sections, duplicates = _sections(body_lines, body_line)
+    in_fence = _fence_flags(body_lines)
+    for i, line in enumerate(body_lines):
+        heading = None if in_fence[i] else atx_heading(line)
+        if heading is not None and heading[0] == 2 and "](" in heading[1]:
+            # A linked section title: the link may hide that it repeats a section (as
+            # [Claims & Provenance](...) would). Refused, never parsed for equivalence.
+            findings.append(Finding(path, body_line + i, "ambiguous-heading",
+                                    "a '## ' section title with a link; write it as plain"
+                                    " text"))
     for ln, _ in duplicates:
         findings.append(Finding(
             path, ln, "duplicate-section", "a '## ' section with this title appears again"
@@ -2416,25 +2605,134 @@ def _mask_inline_code(line: str) -> str:
     return "".join(chars)
 
 
-_LINK_DEST_RE = re.compile(r"\]\([^)]*")
 _CELL_PIPE_RE = re.compile(r"(?<!\\)\|")
 
 
-def _mask_markup_line(line: str) -> str:
-    """_mask_inline_code for the hidden-markup checks, failing closed where a backtick
-    may not open a code span for a renderer: backticks inside a link destination
-    ('](' up to ')') never open one, and on a line with '|' (a table row, where GFM
-    splits cells before reading code spans) each cell is masked on its own. Both only
-    ever mask less, never more."""
-    line = _LINK_DEST_RE.sub(lambda m: m.group().replace("`", "'"), line)
+def _link_tail_end(line: str, i: int) -> int | None:
+    """The index after the ')' that closes the link destination and optional title
+    starting at line[i] (right after '](') as CommonMark reads them: a '<...>'
+    destination, or one with backslash escapes and balanced parentheses, then
+    whitespace and a "...", '...' or (...) title. None when there is no such ')', and
+    when anything is not plain CommonMark: a title right after the destination with no
+    whitespace before it, or an unescaped '(' in a (...) title."""
+    n = len(line)
+    j = i
+    while j < n and line[j] in " \t":
+        j += 1
+    if j < n and line[j] == "<":
+        j += 1
+        while j < n and line[j] not in "<>":
+            j += 2 if line[j] == "\\" else 1
+        if j >= n or line[j] != ">":
+            return None
+        j += 1
+    else:
+        depth = 0
+        while j < n and not (line[j] in " \t" or ord(line[j]) < 32):
+            if line[j] == "\\":
+                j += 2
+                continue
+            if line[j] == "(":
+                depth += 1
+            elif line[j] == ")":
+                if not depth:
+                    break
+                depth -= 1
+            j += 1
+        if depth:
+            return None
+    gap = j
+    while j < n and line[j] in " \t":
+        j += 1
+    if j < n and line[j] in "\"'(":
+        if j == gap:
+            return None  # a title must be separated from the destination
+        close = ")" if line[j] == "(" else line[j]
+        j += 1
+        while j < n and line[j] != close:
+            if close == ")" and line[j] == "(":
+                return None  # not a (...) title, so not a link
+            j += 2 if line[j] == "\\" else 1
+        j += 1
+        while j < n and line[j] in " \t":
+            j += 1
+    return j + 1 if j < n and line[j] == ")" else None
+
+
+def _mask_spans(line: str) -> tuple[str, bool]:
+    """Code spans blanked, read left to right as CommonMark reads them: whichever comes
+    first wins. A backtick run (not escaped) opens a span that closes at the next run of
+    exactly its length; a '](' after an unescaped '[' on this line starts a link
+    destination and title (_link_tail_end), whose backticks open nothing. Returns
+    (masked, ambiguous). ambiguous is True when a '](' has no '[' before it on this line
+    (the link text may have started on an earlier line) or its destination or title does
+    not close on this line (it may go on in the next one): the rest of the line from
+    that '](' is then left as it is, unmasked, so nothing in it can be hidden. The same
+    goes for a link or autolink inside link text (CommonMark has no nested links, so the
+    outer '[...]' is not a link): fail closed rather than guess which one wins. An
+    autolink outside link text is skipped whole (its backticks open nothing)."""
+    if "`" not in line and "](" not in line:
+        return line, False
+    runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(line)]
+    starts = [start for start, _ in runs]
+    by_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(index)
+    chars, openers, i, n = list(line), 0, 0, len(line)
+    while i < n:
+        c = line[i]
+        if c == "\\":
+            i += 2  # an escaped character is literal (an escaped backtick opens nothing)
+        elif c == "`":
+            run = bisect.bisect_right(starts, i) - 1
+            end = runs[run][1]
+            same = by_length.get(end - i, [])
+            k = bisect.bisect_right(same, run)
+            if k < len(same):
+                close = runs[same[k]][1]
+                chars[i:close] = " " * (close - i)
+                i = close
+            else:
+                i = end  # no closing run: literal backticks
+        elif c == "<" and (auto := _AUTOLINK_RE.match(line, i)):
+            if openers:
+                return "".join(chars[:i]) + line[i:], True
+            i = auto.end()
+        elif c == "[":
+            openers += 1
+            i += 1
+        elif c == "]" and line.startswith("](", i):
+            tail = _link_tail_end(line, i + 2) if openers else None
+            if tail is None or openers > 1:
+                return "".join(chars[:i]) + line[i:], True
+            openers -= 1
+            i = tail
+        else:
+            if c == "]" and openers:
+                openers -= 1
+            i += 1
+    return "".join(chars), False
+
+
+def _mask_markup_line(line: str) -> tuple[str, bool]:
+    """_mask_spans for the hidden-markup checks. A line with '|' may be a table row
+    (GFM splits cells before reading code spans, so each cell is masked on its own) or
+    prose (a list item, say, where '|' is plain text): it is masked both ways and only
+    what both readings mask stays masked. Returns (masked, ambiguous) as _mask_spans
+    does."""
+    whole, ambiguous = _mask_spans(line)
     if "|" not in line:
-        return _mask_inline_code(line)
+        return whole, ambiguous
     out, start = [], 0
-    for m in _CELL_PIPE_RE.finditer(line):
-        out.append(_mask_inline_code(line[start:m.start()]) + "|")
-        start = m.end()
-    out.append(_mask_inline_code(line[start:]))
-    return "".join(out)
+    for m in [*_CELL_PIPE_RE.finditer(line), None]:
+        cell, more = _mask_spans(line[start:m.start() if m else len(line)])
+        out.append(cell + ("|" if m else ""))
+        ambiguous = ambiguous or more
+        if m:
+            start = m.end()
+    cells = "".join(out)
+    return "".join(a if a == b else c for a, b, c in zip(whole, cells, line,
+                                                         strict=True)), ambiguous
 
 
 def _code_lines(lines: list[str]) -> list[bool]:
@@ -2644,7 +2942,7 @@ def _validate_vault(root: VaultRoot) -> list[Finding]:
     for paths in events.values():
         for rel in paths:
             findings += [Finding(rel, 1, "duplicate-event-id",
-                                 f"event_id is also used by {other}")
+                                 f"event_id is also used by {shown_path(other)}")
                          for other in sorted(set(paths)) if other != rel]
     return sort_findings(findings)
 
@@ -2737,7 +3035,7 @@ def validate_single_file(path) -> list[Finding]:
     is_intake = _is_intake(os.path.basename(folder)) and name not in _INTAKE_SPECIAL
     if not (is_proposal or is_intake):
         raise UsageError(
-            f"{safe_text(given)}: only intake notes and proposals can be validated alone; "
+            f"{shown_arg(given)}: only intake notes and proposals can be validated alone; "
             "pass the vault folder instead"
         )
     grand = os.path.dirname(folder)
@@ -2745,44 +3043,41 @@ def validate_single_file(path) -> list[Finding]:
         root = grand
     else:
         root = os.path.dirname(grand) if _is_intake(os.path.basename(grand)) else None
+    # Findings name the file relative to its vault (intake/x.md, intake/proposals/x.md;
+    # proposals/x.md outside one): the folders above, a home folder say, never show.
+    shown = os.path.relpath(norm, root or os.path.dirname(folder)).replace(os.sep, "/")
     link = _symlink_below(root or folder, [original, norm])
     if link:
-        shown_link = link if os.path.isabs(given) else os.path.relpath(link, cwd)
-        return [symlink_finding(shown_link, link == root)]
+        if link == (root or folder):
+            return [symlink_finding(shown_arg(link), link == root)]
+        rel_link = os.path.relpath(link, root or os.path.dirname(folder))
+        return [symlink_finding(rel_link.replace(os.sep, "/"), False)]
     if root is None:
-        text, problems = _read_text_nofollow(norm, given)
+        text, problems = _read_text_nofollow(norm, shown)
         if text is None:
             return problems
         if is_intake:
-            return validate_intake_file(given, text, load_schema("intake"))
-        return validate_proposal_file(given, text, load_schema("proposal"))
+            return validate_intake_file(shown, text, load_schema("intake"))
+        return validate_proposal_file(shown, text, load_schema("proposal"))
     try:
         handle = VaultRoot(root)  # opened once; every later step goes through it
     except OSError:
-        return [Finding(given, 1, "file-error",
+        return [Finding(shown, 1, "file-error",
                         "the vault folder could not be opened safely; not read")]
     with handle:
-        return _single_file_in_root(given, norm, handle, is_intake)
+        return _single_file_in_root(shown, handle, is_intake)
 
 
-def _single_file_in_root(given: str, norm: str, root: VaultRoot,
-                         is_intake: bool) -> list[Finding]:
-    rel = os.path.relpath(norm, root.path).replace(os.sep, "/")
-    text, problems = _read_text_nofollow(rel, given, root)
+def _single_file_in_root(rel: str, root: VaultRoot, is_intake: bool) -> list[Finding]:
+    text, problems = _read_text_nofollow(rel, rel, root)
     if text is None:
         return problems
     if is_intake:
-        return validate_intake_file(given, text, load_schema("intake"))
+        return validate_intake_file(rel, text, load_schema("intake"))
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
-    findings += missing
-    # Show config paths the way vault runs do: relative to the root as the user wrote it.
-    shown_root = os.path.normpath(os.path.join(os.path.dirname(os.path.normpath(given)),
-                                               os.pardir, os.pardir))
-    if shown_root != os.curdir:
-        findings = [replace(f, path=Path(shown_root, f.path).as_posix()) for f in findings]
-    return findings + validate_proposal_file(
-        given, text, load_schema("proposal"), config, root
+    return findings + missing + validate_proposal_file(
+        rel, text, load_schema("proposal"), config, root
     )
 
 
@@ -2818,23 +3113,25 @@ def _main(argv) -> int:
     except SystemExit as e:
         return int(e.code or 0)
 
+    # Findings name files relative to the vault (projects/x.md), whatever path was
+    # given: the folders above it (a home folder, say) are never part of the output,
+    # and the privacy check of each shown path sees only the vault's own part.
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [symlink_finding(args.path, target.is_dir())]
+            findings = [symlink_finding(shown_arg(args.path), target.is_dir())]
         elif target.is_dir():
             link = vault_root_symlink(args.path)
-            findings = [symlink_finding(link, True)] if link else [
-                replace(f, path=(target / f.path).as_posix()) for f in validate_vault(target)
-            ]
+            findings = ([symlink_finding(shown_arg(link), True)] if link
+                        else validate_vault(target))
         elif target.is_file():
             findings = validate_single_file(target)
         elif os.path.lexists(target):
-            findings = [Finding(args.path, 1, "file-error",
+            findings = [Finding(shown_arg(args.path), 1, "file-error",
                                 "not a regular file or folder (a pipe, socket or device);"
                                 " not read")]
         else:
-            raise UsageError(f"no such file or directory: {safe_text(args.path)}")
+            raise UsageError(f"no such file or directory: {shown_arg(args.path)}")
     except UsageError as e:
         _emit(f"brain_validate: {e}", sys.stderr)
         return 2

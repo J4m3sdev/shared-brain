@@ -37,12 +37,17 @@ python3 path/to/shared-brain/tools/brain_new_intake.py --vault path/to/vault \
 ```
 
 It picks today's date and a new uuid, checks the note exactly like the validator, refuses
-(exit 1, nothing written) if anything is wrong, and prints the path it wrote. Add `--dry-run`
+(exit 1) if anything is wrong, and prints the path it wrote. Exit 1 usually means nothing was
+written; after `sync-failed`, or a message that the note may have been published, check
+`intake/` for it before writing it again. Add `--dry-run`
 to preview. If you are unsure whether a write went through, rerun with the same `--date` and
 `--event-id` (both are in the printed filename): an identical note gives
 `already exists (identical)`, never a second copy.
 
 ### By hand
+
+Only where the tool cannot run. On a machine that shares the vault with other machines
+(Obsidian Sync or git), always use the tool.
 
 Filename: `intake/YYYY-MM-DD-<uuid>-<agent>.md`
 

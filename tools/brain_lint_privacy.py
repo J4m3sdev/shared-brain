@@ -36,9 +36,6 @@ import brain_validate as bv
 DENY_FILE = ".brain-privacy-deny.local"
 ALLOW_FILE = ".brain-privacy-allow"
 MAX_BYTES = bv.MAX_FILE_BYTES
-# Lines longer than the validator's limit are scanned in overlapping windows; the
-# overlap is longer than any bounded pattern match (a 31-label hostname is the longest).
-WINDOW_OVERLAP = 4096
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".venv",
              "venv", "node_modules"}
 SKIP_DIR_GLOBS = ("pr1-*",)
@@ -89,22 +86,9 @@ class Report:
 
 def privacy_hits(text: str) -> list[tuple[int, str]]:
     """(line, "privacy-<name>") hits from the validator's scan_privacy. A line longer
-    than the validator's limit (which scan_privacy skips) is scanned in windows."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    if all(len(line) <= bv.MAX_LINE_CHARS for line in lines):
-        hits = bv.scan_privacy(text)
-    else:
-        pieces, origin = [], []
-        step = bv.MAX_LINE_CHARS - WINDOW_OVERLAP
-        for ln, line in enumerate(lines, 1):
-            for start in range(0, max(len(line), 1), step):
-                pieces.append(line[start:start + bv.MAX_LINE_CHARS])
-                origin.append(ln)
-                if start + bv.MAX_LINE_CHARS >= len(line):
-                    break
-        hits = sorted({(origin[i - 1], name) for i, name in bv.scan_privacy("\n".join(pieces))})
-    return [(ln, "privacy-" + name) for ln, name in hits]
+    than the validator's limit (which the validator itself skips) is scanned in
+    overlapping windows."""
+    return [(ln, "privacy-" + name) for ln, name in bv.scan_privacy(text, windows=True)]
 
 
 def deny_hits(text: str, terms: list[str]) -> list[tuple[int, str]]:
@@ -117,7 +101,7 @@ def deny_hits(text: str, terms: list[str]) -> list[tuple[int, str]]:
 
 def path_hits(path: str, terms: list[str]) -> list[str]:
     """Rules a file name itself breaks: privacy-<name> and deny-term."""
-    rules = sorted({"privacy-" + name for _, name in bv.scan_privacy(path)})
+    rules = sorted({"privacy-" + name for name in bv.name_privacy_hits(path)})
     if any(term in path.casefold() for term in terms):
         rules.append("deny-term")
     return rules
@@ -177,8 +161,10 @@ def git_tracked(root: str) -> list[str]:
 
 
 def staged_blobs(root: str, report: Report):
-    """Yield (path, data) for each added, copied, modified or renamed staged file. A
-    staged symlink or submodule is skipped; a blob over MAX_BYTES is never read."""
+    """Yield (path, data, problem) for each added, copied, modified or renamed staged
+    file: problem is None, or "symlink", "not-regular" (a submodule) or "too-large" (a
+    blob over MAX_BYTES, never read) for one whose content is skipped. Every name is
+    yielded, so every staged file name is scanned."""
     names = _git(root, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT"])
     index = _git(root, ["ls-files", "-s", "-z"])
     if names is None or index is None:
@@ -192,9 +178,9 @@ def staged_blobs(root: str, report: Report):
             continue
         mode, sha = fields[0], fields[1]
         if mode == "120000":
-            report.skipped["symlink"] += 1
+            yield path, None, "symlink"
         elif not mode.startswith("100"):
-            report.skipped["not-regular"] += 1
+            yield path, None, "not-regular"
         else:
             entries.append((path, sha))
     if not entries:
@@ -212,7 +198,7 @@ def staged_blobs(root: str, report: Report):
         if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
             raise Usage("git-failed")
         if int(parts[2]) > MAX_BYTES:
-            report.skipped["too-large"] += 1
+            yield path, None, "too-large"
         else:
             small.append((path, sha))
     if not small:
@@ -227,7 +213,7 @@ def staged_blobs(root: str, report: Report):
         if end < 0 or len(header) != 3 or not header[2].isdigit():
             raise Usage("git-failed")
         size = int(header[2])
-        yield path, out[end + 1:end + 1 + size]
+        yield path, out[end + 1:end + 1 + size], None
         pos = end + 1 + size + 1
 
 
@@ -245,24 +231,22 @@ def _skip_file(name: str) -> bool:
 
 def walk(top: str, report: Report):
     """Yield the paths below top (relative to it, with "/"), skipping SKIP_DIRS and
-    SKIP_DIR_GLOBS folders. Symlinked folders are counted as skipped, not entered. A
-    folder that cannot be listed is a walk-failed error (exit 2), never skipped quietly."""
+    SKIP_DIR_GLOBS folders. A symlinked folder is yielded itself (so its name is scanned;
+    reading it is then skipped as a symlink), never entered. A folder that cannot be
+    listed is a walk-failed error (exit 2), never skipped quietly."""
     def failed(error: OSError) -> None:
         where = os.path.relpath(error.filename or top, top).replace(os.sep, "/")
         report.errors.append((where, 0, "walk-failed"))
 
     for dirpath, dirnames, filenames in os.walk(top, onerror=failed, followlinks=False):
-        keep = []
+        keep, links = [], []
         for name in sorted(dirnames):
             if _skip_dir(name):
                 continue
-            if os.path.islink(os.path.join(dirpath, name)):
-                report.skipped["symlink"] += 1
-                continue
-            keep.append(name)
+            (links if os.path.islink(os.path.join(dirpath, name)) else keep).append(name)
         dirnames[:] = keep
         rel_dir = os.path.relpath(dirpath, top)
-        for name in sorted(filenames):
+        for name in sorted(filenames + links):
             if not _skip_file(name):
                 rel = name if rel_dir == "." else os.path.join(rel_dir, name)
                 yield rel.replace(os.sep, "/")
@@ -286,11 +270,15 @@ def read_file(rel: str, root) -> tuple[bytes | None, str | None]:
 
 def _inside(path: str, root: str) -> str | None:
     """path relative to root with "/" separators, or None when it is outside root. The
-    folder part is resolved (root is too), so a path reached through a symlinked folder
-    is still known to be inside; the last component is not, so a symlink is seen."""
-    absolute = os.path.abspath(path)
-    real = os.path.join(os.path.realpath(os.path.dirname(absolute)),
-                        os.path.basename(absolute))
+    folder part is resolved (root is too) before any ".." in it is applied, as the
+    system does (never abspath() first: alias/../x is below alias's target), so a path
+    reached through a symlinked folder is still known to be inside; the last component
+    is not, so a symlink is seen."""
+    head, tail = os.path.split(path)
+    if tail in ("", os.curdir, os.pardir):
+        real = os.path.realpath(path)
+    else:
+        real = os.path.join(os.path.realpath(head or os.curdir), tail)
     rel = os.path.relpath(real, root)
     if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
         return None
@@ -429,8 +417,8 @@ def lint(args) -> Report:
 
         if args.staged:
             report.mode = "staged"
-            for path, data in staged_blobs(root, report):
-                scan(path, data, None)
+            for path, data, problem in staged_blobs(root, report):
+                scan(path, data, problem)
         elif args.paths:
             report.mode = "paths"
             for given in args.paths:
@@ -439,28 +427,50 @@ def lint(args) -> Report:
         else:
             report.mode = "tracked" if tracked is not None else "walk"
             for rel in (tracked if tracked is not None else walk(root, report)):
-                if os.path.realpath(os.path.join(root, rel)) == deny_real:
+                if _is_deny_list(os.path.join(root, rel), deny_real):
                     continue
                 scan(rel, *read_file(rel, vroot))
         apply_allow(results, allow, report.mode in ("tracked", "walk"), report)
     return report
 
 
+def _is_deny_list(path: str, deny_real: str) -> bool:
+    """path is the deny-list file itself (never scanned). A symlink is never it: its
+    name is scanned like any other, wherever it points."""
+    return not os.path.islink(path) and os.path.realpath(path) == deny_real
+
+
+def _no_trailing(given: str) -> str:
+    """given without trailing separators or '/.' parts, so a symlink named with them is
+    still seen as the symlink (lstat of 'link/' follows it). '/' stays '/'."""
+    seps = "/" + os.sep
+    name = given
+    while True:
+        trimmed = name.rstrip(seps)
+        if trimmed[-2:-1] in tuple(seps) and trimmed.endswith("."):
+            trimmed = trimmed[:-1]
+        if not trimmed or trimmed == name:
+            return name
+        name = trimmed
+
+
 def _explicit(given: str, root: str, vroot, deny_real: str, report: Report):
     """Yield (shown path, data, problem) for one path argument: a file, or every file
     below a folder. Paths inside the repo are read root-relative without following
     any symlink and shown repo-relative, so allow-list entries apply to them."""
+    given = _no_trailing(given)  # 'link/' and 'link/.' would name the link's target
     if not os.path.lexists(given):
         raise Usage("path-missing")
-    if os.path.islink(given):
-        report.skipped["symlink"] += 1
+    if os.path.islink(given):  # never followed, but its name is scanned
+        rel = _inside(given, root)
+        yield (given if rel is None else rel), None, "symlink"
         return
     if os.path.isdir(given):
         files = [os.path.join(given, rel) for rel in walk(given, report)]
     else:
         files = [given]
     for path in files:
-        if os.path.realpath(path) == deny_real:
+        if _is_deny_list(path, deny_real):
             continue
         rel = _inside(path, root)
         if rel is not None:

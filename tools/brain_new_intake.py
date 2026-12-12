@@ -54,12 +54,10 @@ _NO_LINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
 # fsync on a folder is refused by some file systems; any other error (EIO) is reported.
 _NO_DIR_SYNC = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", -1),
                 getattr(errno, "EOPNOTSUPP", -1)}
-# The agent slug ends up in the filename, so it is scanned with every privacy pattern
-# ignoring case (the slug is lowercase; some token patterns need capitals).
-# (A pattern that is not a plain regex is used as is; none of those fit a slug anyway.)
-_SLUG_PATTERNS = [(p, re.compile(p.regex.pattern, p.regex.flags | re.IGNORECASE)
-                   if isinstance(p.regex, re.Pattern) else p.regex)
-                  for p in bv.PRIVACY_PATTERNS]
+# The agent slug ends up in the filename and in the output, so it goes through the
+# validator's one name check (bv.name_privacy_hits: the whole slug and every part after
+# a separator), ignoring case (the slug is lowercase; some token patterns need capitals).
+_DESCRIPTIONS = {p.name: p.description for p in bv.PRIVACY_PATTERNS}
 SKELETON = """# {title}
 
 ## Claims
@@ -76,16 +74,18 @@ class UsageError(Exception):
     pass
 
 
-# Set once this run has linked a note into intake/ (for the interrupt message).
-_STATE = {"published": False}
+# For the interrupt message: False, "linking" while link() may have published the note,
+# then True once this run has linked a note into intake/.
+_STATE: dict = {"published": False}
 
 
 class Refused(Exception):
     """published is True when the note's final name was already linked (a later step,
-    such as the folder sync, failed), so 'nothing written' would be wrong."""
+    such as the folder sync, failed), so 'nothing written' would be wrong, and "unknown"
+    when the final name could not be inspected after the link."""
 
     def __init__(self, findings: list[bv.Finding], path: str | None = None,
-                 published: bool = False):
+                 published: bool | str = False):
         super().__init__("refused")
         self.findings = findings
         self.path = path
@@ -155,11 +155,10 @@ def _flag_findings(fields: dict, schema: dict) -> list[bv.Finding]:
         return findings
     if not bv._is_calendar_date(fields["date"]):
         findings.append(bv.Finding(shown, 1, "invalid-date", "date is not a real calendar date"))
-    for pattern, regex in _SLUG_PATTERNS:
-        if regex.search(fields["agent"]):
-            findings.append(bv.Finding(shown, 1, f"privacy-{pattern.name}",
-                                       f"possible {pattern.description} in the agent slug;"
-                                       " never put this in the vault"))
+    for name in sorted(bv.name_privacy_hits(fields["agent"], any_case=True)):
+        findings.append(bv.Finding(shown, 1, f"privacy-{name}",
+                                   f"possible {_DESCRIPTIONS[name]} in the agent slug;"
+                                   " never put this in the vault"))
     name = _note_name(fields)
     if len(name.encode("utf-8")) > MAX_NAME_BYTES:
         findings.append(bv.Finding(shown, 1, "intake-filename",
@@ -240,8 +239,15 @@ class Intake:
             raise UsageError("--vault must be an existing folder")
         if bv.vault_root_symlink(vault) is not None:
             raise _root_symlink()
-        cwd = bv._logical_cwd()
-        root = os.path.normpath(vault if os.path.isabs(vault) else os.path.join(cwd, vault))
+        # Pinned like the publisher and the validator pin it: never lexically
+        # normalized first (alias/../vault would name another folder than the system
+        # opens when alias is a symlink), and '..' after a folder name is refused.
+        try:
+            head, tail = bv._split_root(vault)
+        except ValueError:
+            raise UsageError("--vault must name a folder (no '..' after a folder name)"
+                             ) from None
+        root = os.path.join(head, tail)
         self.path = os.path.join(root, INTAKE_DIR)
         self.fd: int | None = None
         if not bv.DIR_FD_WALK:
@@ -264,13 +270,35 @@ class Intake:
                 self.fd = os.open(INTAKE_DIR, bv._DIR_FLAGS, dir_fd=root_fd)
             except OSError:
                 raise Refused([_intake_state(root_fd, root)]) from None
-        finally:
+        except BaseException:
             os.close(root_fd)
+            raise
+        self.root_fd: int | None = root_fd  # kept, so verify() can look intake/ up again
 
     def close(self) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        for attr in ("fd", "root_fd"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                os.close(fd)
+                setattr(self, attr, None)
+
+    def verify(self, rel: str) -> None:
+        """intake/ looked up again from the pinned vault root (not through a symlink) must
+        still be the folder this run holds open (st_dev, st_ino); else Refused
+        (intake-moved): a folder moved out of the vault is never written into."""
+        if self.fd is None or getattr(self, "root_fd", None) is None:
+            return
+        try:
+            now = os.stat(INTAKE_DIR, dir_fd=self.root_fd, follow_symlinks=False)
+            held = os.fstat(self.fd)
+            same = (stat.S_ISDIR(now.st_mode)
+                    and (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino))
+        except OSError:
+            same = False
+        if not same:
+            raise Refused([bv.Finding(rel, 1, "intake-moved",
+                                      "intake/ was moved or replaced while writing; nothing"
+                                      " written")], rel)
 
     def _at(self, name: str) -> dict:
         return {} if self.fd is None else {"dir_fd": self.fd}
@@ -425,10 +453,21 @@ def _compare_existing(intake: Intake, name: str, rel: str, data: bytes) -> str:
     raise _exists(rel)
 
 
+class _StageFailed(Exception):
+    """Staging failed (error: the exception class name); cleaned is False when the
+    temporary file it created could not be removed again."""
+
+    def __init__(self, error: str, cleaned: bool):
+        super().__init__(error)
+        self.error = error
+        self.cleaned = cleaned
+
+
 def _stage(intake: Intake, tmp: str, data: bytes) -> tuple[int, tuple[int, int]]:
     """Create tmp with O_EXCL|O_NOFOLLOW, write data and fsync it. Returns the still open
     descriptor and the file's identity (st_dev, st_ino). On failure only that file is
-    removed (if its identity is known) and the error re-raised."""
+    removed (if its identity is known) and _StageFailed says whether that worked (an
+    interrupt is re-raised as it is)."""
     fd = intake.open(tmp, WRITE_FLAGS)
     ident = None
     try:
@@ -436,10 +475,11 @@ def _stage(intake: Intake, tmp: str, data: bytes) -> tuple[int, tuple[int, int]]
         ident = (st.st_dev, st.st_ino)
         _write_all(fd, data)
         os.fsync(fd)
-    except BaseException:
+    except BaseException as e:
         os.close(fd)
-        if ident is not None:
-            intake.remove_own(tmp, ident)
+        cleaned = ident is not None and intake.remove_own(tmp, ident)
+        if isinstance(e, OSError):
+            raise _StageFailed(type(e).__name__, cleaned) from None
         raise
     return fd, ident
 
@@ -464,32 +504,97 @@ def _cleanup_warning(rel: str) -> bv.Finding:
                       " be removed; the validator reports it, remove it by hand", "warning")
 
 
+def _check_linked(intake: Intake, name: str, tmp: str, rel: str, fd: int,
+                  ident: tuple[int, int], data: bytes) -> None:
+    """After the link: the final name must be the staged file (st_dev, st_ino) holding
+    exactly data, read back through the open descriptor. One look at the name decides
+    everything: it is removed again only when that look shows the staged file itself,
+    or the very file at the temporary name (a file swapped in there before the link:
+    the link made a second name for it, so removing that name loses nothing), and only
+    while it still is that file (remove_own checks the same identity again). Anything
+    else at the name is left alone. A look that fails is "may have been published",
+    never "nothing written". Raises Refused unless the note is intact."""
+    try:
+        now = intake.stat(name)
+    except FileNotFoundError:
+        _STATE["published"] = False
+        raise Refused([bv.Finding(rel, 1, "file-error", "the final name was removed by"
+                                  " someone else right after the link; nothing published")],
+                      rel) from None
+    except OSError as e:
+        _STATE["published"] = "unknown"
+        raise Refused([bv.Finding(rel, 1, "file-error", "the final name could not be checked"
+                                  f" after the link ({_errno_name(e)}); the note may have"
+                                  " been published. Check intake/ for it before running"
+                                  " again with the same --date and --event-id")],
+                      rel, published="unknown") from None
+    at_name = (now.st_dev, now.st_ino)
+    if not (stat.S_ISREG(now.st_mode) and at_name == ident):
+        _STATE["published"] = False
+        # The same file as the temporary name: what this run's link() created.
+        linked = intake.ident(tmp) == at_name and now.st_nlink > 1
+        if linked and intake.remove_own(name, at_name):
+            raise Refused([bv.Finding(rel, 1, "file-error", "the staged note was replaced"
+                                      " before the link; the linked name was removed again"
+                                      " (the replacement is left at the temporary name)")],
+                          rel)
+        raise Refused([bv.Finding(rel, 1, "file-error", "the final name does not hold this"
+                                  " run's note (the staged file was replaced, or the name"
+                                  " was replaced after the link) and was left alone; check"
+                                  " it by hand")], rel)
+    try:
+        intact = _read_back(fd, len(data)) == data
+    except OSError:
+        intact = False  # could not be read back: never reported as written
+    if intact:
+        return
+    if intake.remove_own(name, ident):
+        _STATE["published"] = False
+        raise Refused([bv.Finding(rel, 1, "file-error", "the linked note was changed or"
+                                  " unreadable right after the link and was removed again;"
+                                  " nothing published")], rel)
+    _STATE["published"] = "unknown"
+    raise Refused([bv.Finding(rel, 1, "file-error", "the linked note was changed or unreadable"
+                              " right after the link and could not be removed again; the"
+                              " final name may still hold it, check it by hand")],
+                  rel, published="unknown")
+
+
 def _publish(intake: Intake, name: str, rel: str, data: bytes) -> tuple[str, list]:
     """Stage the note in a temporary file, then link it to name (never replacing
     anything) and remove the temporary name. The staged file's descriptor stays open
     and its identity is held from creation: after the link the final name must be that
     file (st_dev, st_ino) holding exactly data, read back through the descriptor;
-    otherwise the name this run linked is removed again (only while it is still the
-    file it linked) and nothing is published. Cleanup removes only the staged file and
-    a failed cleanup is reported as a warning. Without link() nothing is published.
+    otherwise the name is removed again only while it is the staged file itself
+    (anything else there is never removed) and nothing is published (_check_linked).
+    intake/ is checked against the vault root right before the link. Cleanup removes
+    only the staged file; a failed cleanup is reported as a warning, also next to a
+    refusal. Without link() nothing is published.
     Returns ('written' or 'identical', warnings)."""
     tmp = TMP_PREFIX + secrets.token_hex(8)
     try:
         fd, ident = _stage(intake, tmp, data)
-    except OSError as e:
-        raise Refused([bv.Finding(rel, 1, "file-error",
-                                  f"note could not be written ({type(e).__name__})")],
-                      rel) from None
-    warnings = []
+    except (OSError, _StageFailed) as e:
+        error = e.error if isinstance(e, _StageFailed) else type(e).__name__
+        found = [bv.Finding(rel, 1, "file-error", f"note could not be written ({error})")]
+        if isinstance(e, _StageFailed) and not e.cleaned:
+            found.append(_cleanup_warning(rel))
+        raise Refused(found, rel) from None
+    warnings: list = []
+    refused = None
     try:
         if not intake.holds(tmp, ident):
             raise Refused([bv.Finding(rel, 1, "file-error", "the staged note was replaced"
                                       " before publishing; nothing published")], rel)
+        intake.verify(rel)
+        _STATE["published"] = "linking"  # from here an interrupt may follow the link
         try:
             intake.link(tmp, name)
         except FileExistsError:
+            _STATE["published"] = False
             return _compare_existing(intake, name, rel, data), warnings
         except (OSError, NotImplementedError) as e:
+            _STATE["published"] = False
             if isinstance(e, NotImplementedError) or e.errno in _NO_LINK:
                 raise Refused([bv.Finding(rel, 1, "publish-unsupported",
                                           "this file system does not support link(), so the"
@@ -499,28 +604,22 @@ def _publish(intake: Intake, name: str, rel: str, data: bytes) -> tuple[str, lis
                                       f"note could not be published ({type(e).__name__})")],
                           rel) from None
         _STATE["published"] = True
-        if not intake.holds(name, ident) or _read_back(fd, len(data)) != data:
-            linked = intake.ident(name)
-            removed = linked is not None and intake.remove_own(name, linked)
-            if removed:
-                _STATE["published"] = False
-            raise Refused([bv.Finding(rel, 1, "file-error",
-                                      "the staged note was replaced or changed while it was"
-                                      " linked; " + ("the linked name was removed again"
-                                                     if removed else "the final name does"
-                                                     " not hold this run's note"))],
-                          rel, published=not removed)
+        _check_linked(intake, name, tmp, rel, fd, ident, data)
+    except Refused as r:
+        refused = r
+        raise
     finally:
         os.close(fd)
         if not intake.remove_own(tmp, ident):
-            warnings.append(_cleanup_warning(rel))
+            (warnings if refused is None else refused.findings).append(_cleanup_warning(rel))
     try:
         intake.sync()
     except OSError as e:
         raise Refused([bv.Finding(rel, 1, "sync-failed",
                                   "the note was published but intake/ could not be synced"
                                   f" ({_errno_name(e)}); it may not survive a crash. Run"
-                                  " again to confirm it")], rel, published=True) from None
+                                  " again to confirm it")] + warnings,  # cleanup-failed kept
+                      rel, published=True) from None
     return "written", warnings
 
 
@@ -530,6 +629,7 @@ def write_note(intake: Intake, rel: str, data: bytes, event_id: str) -> tuple[st
     really confirms the note."""
     name = rel.split("/", 1)[1]
     intake.lock(rel)
+    intake.verify(rel)
     if _duplicate_event(intake.names(), name, event_id):
         raise Refused([bv.Finding(rel, 1, "duplicate-event-id",
                                   "another intake note already uses this event_id")], rel)
@@ -633,7 +733,11 @@ def main(argv=None) -> int:
     try:
         return _main(argv)
     except KeyboardInterrupt:
-        if _STATE["published"]:
+        if _STATE["published"] in ("linking", "unknown"):
+            bv._emit("brain_new_intake: interrupted while the note was being linked into"
+                     " intake/; it may have been published. Run again with the same --date"
+                     " and --event-id to confirm it", sys.stderr)
+        elif _STATE["published"]:
             bv._emit("brain_new_intake: interrupted after the note was linked into intake/;"
                      " run again with the same --date and --event-id to confirm it",
                      sys.stderr)
@@ -664,7 +768,8 @@ def _main(argv) -> int:
     except Refused as r:
         status, rel, findings, note = "refused", r.path, bv.sort_findings(r.findings), None
         published = r.published
-    shown = None if rel is None else bv.safe_text(rel, None)
+    shown = (None if rel is None  # the one name check for every emitted value
+             else bv.REDACTED if bv.private_name(rel) else bv.safe_text(rel, None))
     if args.format == "json":
         out = {"path": shown, "status": status, "findings": [f.to_dict() for f in findings]}
         if note is not None:
@@ -673,7 +778,9 @@ def _main(argv) -> int:
     elif status == "refused":
         for f in findings:
             bv._emit(f.format(), sys.stdout)
-        summary = ("the note was published, but a later step failed" if published
+        summary = ("the note may have been published; check intake/ before running again"
+                   if published == "unknown"
+                   else "the note was published, but a later step failed" if published
                    else "nothing written")
         bv._emit(f"brain_new_intake: refused, {summary} ({len(findings)} finding(s))",
                  sys.stderr)

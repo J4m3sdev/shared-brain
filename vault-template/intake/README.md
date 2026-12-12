@@ -10,7 +10,7 @@ The create-only inbox. Agents write here; nothing else in the vault is theirs to
 - No secrets, network identifiers, or personal data, and no fenced code blocks. Summarise and cite instead.
 - After writing, tell the human "(queued in the vault intake)".
 
-The shared-brain repo's `tools/brain_new_intake.py` writes a valid note for you (`--dry-run` to preview); the full agent instructions are its `skill/brain/SKILL.md`. Writing by hand works too, in the format below.
+The shared-brain repo's `tools/brain_new_intake.py` writes a valid note for you (`--dry-run` to preview); the full agent instructions are its `skill/brain/SKILL.md`. On a vault shared with other machines (Obsidian Sync or git) always use it; write by hand, in the format below, only where the tool cannot run and the vault is not shared.
 
 ## Filename
 

@@ -190,9 +190,13 @@ class DocsTests(unittest.TestCase):
                               "accumulate in `intake/`"):
                     self.assertIn(piece, status)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        status = readme.split("## Status\n", 1)[1].split("\n## ", 1)[0]
-        for piece in ("Slice 3", "`tools/brain_publish.py`", "`tools/brain_lint_privacy.py`",
-                      "slice 4", "not built yet"):
+        # The build-slice "Status" section became "What's included" before going public.
+        self.assertNotIn("## Status\n", readme)
+        status = readme.split("## What's included\n", 1)[1].split("\n## ", 1)[0]
+        for piece in ("`tools/brain_validate.py`", "`tools/brain_new_intake.py`",
+                      "`tools/brain_publish.py`", "`tools/brain_lint_privacy.py`",
+                      "`skill/brain/SKILL.md`", "`curator/CURATOR.md`", "Intentionally not built",
+                      "no MCP server"):
             self.assertIn(piece, status)
         for stale in ("publisher (planned", "lint is planned", "privacy lint CLI (slice 3)",
                       "No publisher exists yet", "not built yet: slice 3"):

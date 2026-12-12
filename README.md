@@ -30,7 +30,7 @@ flowchart LR
 3. **Curate.** The agent wakes a curator agent, which verifies claims against the cited sources, dedupes against what the vault already says, and writes a proposal into `intake/proposals/`.
 4. **Publish.** The publisher script applies proposals. Additive, verified changes are applied automatically (`auto_apply`); anything that rewrites, removes, or contradicts existing notes waits for a human (`review_hold`).
 5. **Receipts.** Every intake note ends with a row in `intake/RECEIPTS.md`, so writers can see what happened to what they reported.
-6. **Sync.** The vault travels between machines with Obsidian Sync (recommended) or a private git remote.
+6. **Sync.** The vault travels between machines with Obsidian Sync (recommended, see [docs/setup-obsidian-sync.md](docs/setup-obsidian-sync.md)) or a private git remote ([docs/setup-git-sync.md](docs/setup-git-sync.md)). One machine runs the publisher; every other machine only creates intake notes. [docs/agent-hosts.md](docs/agent-hosts.md) shows how to connect Claude Code, Codex, chat bots and scheduled jobs.
 
 See [docs/concepts.md](docs/concepts.md) for the full model and [docs/privacy.md](docs/privacy.md) for what must never be written to the vault.
 
@@ -39,7 +39,7 @@ See [docs/concepts.md](docs/concepts.md) for the full model and [docs/privacy.md
 ```
 README.md            this file
 AGENTS.md            instructions for agents working on this repo
-docs/                concepts, intake and proposal specs, privacy rules
+docs/                concepts, specs, publisher, privacy, sync and agent host guides
 vault-template/      the starter vault you copy
   AGENTS.md          the vault working agreement for agents
   CLAUDE.md          imports the agreement for Claude-based agents
@@ -108,14 +108,22 @@ python3 tools/brain_lint_privacy.py --staged   # staged changes, for a pre-commi
 
 It scans the repo with the validator's privacy patterns, plus an optional git-ignored local deny-list of terms that must never be committed (`.brain-privacy-deny.local`), and prints only file, line and rule. CI runs it; the pre-commit hook is opt-in. Details: [docs/privacy.md](docs/privacy.md#privacy-lint).
 
-## Status
+## What's included
 
-Slice 1 (done): the vault template, docs, intake and proposal formats, examples, and `tools/brain_validate.py`, which validates vaults, privacy-scans every intake note and proposal file including decoded frontmatter and operation strings (canonical notes are intentionally not scanned), checks proposal sources and targets against their hashes, rejects unsafe and reserved operation paths, never follows symlinks, and treats a missing or broken publisher config as "nothing is writable". Slice 2 (done, PR #2): `tools/brain_new_intake.py` creates one valid intake note, create-only; `skill/brain/SKILL.md` is the portable agent skill, with setup notes for Claude Code, Codex and other hosts; `curator/CURATOR.md` is the curator's prompt and checklist, with `curator/proposal-template.md` as a starter proposal. Slice 3 (this branch): `tools/brain_publish.py`, the publisher, and `tools/brain_lint_privacy.py`, the repo privacy lint with an opt-in pre-commit hook. The curator and the publisher are run by you (or your own scheduler); nothing runs them automatically. Planned and **not built yet**: slice 4, the sync guides (Obsidian Sync first, a private git remote second).
+- **The vault template** (`vault-template/`), the intake and proposal formats with JSON Schemas (`schemas/`), and a synthetic example set (`examples/vault-sample/`).
+- **The validator** (`tools/brain_validate.py`): checks vaults, intake notes and proposals; privacy-scans every intake note and proposal file, decoded frontmatter and operation strings included (canonical notes are intentionally not scanned); checks proposal sources and targets against their hashes; rejects unsafe and reserved operation paths; never follows symlinks; and treats a missing or broken publisher config as "nothing is writable".
+- **The intake writer** (`tools/brain_new_intake.py`): creates one valid intake note, create-only.
+- **The publisher** (`tools/brain_publish.py`): the only writer of canonical notes; applies proposals, holds the rest for a human's `--approve`, audits and rolls back, and records receipts.
+- **The privacy lint** (`tools/brain_lint_privacy.py`) with an opt-in pre-commit hook.
+- **The agent skill** (`skill/brain/SKILL.md`) with setup notes for Claude Code, Codex and other hosts, and **the curator prompt and checklist** (`curator/CURATOR.md`) with a starter proposal.
+- **Guides** for syncing with Obsidian Sync or a private git remote, and for connecting agent hosts (`docs/`).
+
+Intentionally not built: nothing runs the curator or the publisher automatically (you run them, or schedule them yourself); there is no vector search, no search index and no MCP server.
 
 ## What this is not
 
 - Not a hosted service. It is a folder of Markdown files plus small scripts you run yourself.
-- No vector search and no MCP server in v1. Agents read and create files. If you already run an Obsidian MCP server, shared-brain can sit in front of it: the MCP server reads, and writes go through intake.
+- No vector search and no MCP server. Agents read and create files. If you already run an Obsidian MCP server, shared-brain can sit in front of it: the MCP server reads, and writes go through intake.
 - Not a real-time multi-writer database. Changes are queued, reviewed, and applied by one writer.
 - Not a secret store. Secrets and private infrastructure details never belong in the vault.
 

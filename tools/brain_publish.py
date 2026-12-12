@@ -50,6 +50,7 @@ except ImportError:  # Windows: the publisher refuses to run (see docs/publisher
 STATUSES = ("applied", "held", "stale_hash", "invalid", "skipped_duplicate", "audit_failed",
             "apply_failed")
 FAILED = ("stale_hash", "invalid", "audit_failed", "apply_failed")
+META = "_meta"
 LEDGER = "_meta/publish-ledger.jsonl"
 RECEIPTS = "intake/RECEIPTS.md"
 PROPOSALS = "intake/proposals"
@@ -59,9 +60,11 @@ MAX_LEDGER_BYTES = 64 * 1024 * 1024
 LOCK_TIMEOUT_ENV = "BRAIN_PUBLISH_LOCK_TIMEOUT"
 LOCK_TIMEOUT = 10.0
 EXIT_INTERRUPTED = 130
-SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")  # the schema's proposal_id shape, any length
-REDACTED = "(redacted)"
+# The schema's proposal_id shape, up to the longest one a proposal file name can hold.
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,254}")
+REDACTED = bv.REDACTED
 RECEIPTS_MAX_BYTES = 1024 * 1024 - 64 * 1024  # stays below the validator's 1 MiB limit
+RECEIPT_NOTE_CHARS = 2000  # a longer note column is cut (the ledger keeps every rule)
 OP_INDEX_RE = re.compile(r"operations\[([0-9]+)\]")
 # Validator findings that mean the vault moved on since the curator hashed it.
 STALE_RULES = frozenset({"source-hash-mismatch", "expected-hash-mismatch", "create-exists",
@@ -135,6 +138,7 @@ class Result:
     events: list[dict] = field(default_factory=list)
     sha: str | None = None  # sha256 of the proposal bytes as loaded
     final_sha: str | None = None  # after status: applied
+    record: bool = True  # False: reported only (a status: applied file), never recorded
 
     def to_dict(self) -> dict:
         out = {"path": _shown(self.path), "status": self.status,
@@ -161,9 +165,13 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Every value that reaches the output, the ledger, intake/RECEIPTS.md or an index goes
+# through bv.private_name (whole value, after each separator, length capped): _slug,
+# _shown, _recordable_path, recorded_events, _cell and render_index.
+
 def _slug(value) -> str | None:
     """value when it is a plain slug without a privacy hit, else None (never recorded)."""
-    if isinstance(value, str) and SLUG_RE.fullmatch(value) and not bv.scan_privacy(value):
+    if isinstance(value, str) and SLUG_RE.fullmatch(value) and not bv.private_name(value):
         return value
     return None
 
@@ -171,20 +179,56 @@ def _slug(value) -> str | None:
 def _shown(path: str) -> str:
     """A path for output: control characters escaped, and REDACTED when any privacy
     pattern matches it (a file name is never echoed with a private value in it)."""
-    return REDACTED if bv.scan_privacy(path) else bv.safe_text(path)
+    return REDACTED if bv.private_name(path) else bv.safe_text(path)
 
 
 def _recordable_path(path: str) -> str | None:
     """The proposal path as the ledger may hold it, or None: one plain file name in
     intake/proposals/ without control characters or a privacy hit."""
     if (_PROPOSAL_PATH_RE.fullmatch(path) and bv.safe_text(path, None) == path
-            and not bv.scan_privacy(path)):
+            and not bv.private_name(path)):
         return path
     return None
 
 
+def _path_ref(path: str) -> str:
+    """sha256 of a proposal path: recorded (proposal_ref) in place of a path that is
+    recorded as null, so the record still names its file without showing the name."""
+    return _sha256(os.fsencode(path))
+
+
+def _file_key(path: str) -> str:
+    """How a ledger record names the proposal file at path: its recordable path, else
+    its proposal_ref (a path is never 64 hex digits, so the two cannot meet)."""
+    shown = _recordable_path(path)
+    return shown if shown is not None else _path_ref(path)
+
+
+def _record_key(record: dict) -> str | None:
+    """The _file_key a ledger record names (None: an old record with neither)."""
+    return record["proposal_path"] or record.get("proposal_ref")
+
+
+def _cell(value) -> str:
+    """One receipts table cell: REDACTED for anything private (bv.private_name, which
+    also refuses a non-string or an over-long value), with control characters and '|'
+    escaped so a value can never add a column or a line."""
+    if value is None:
+        return ""
+    if bv.private_name(value):
+        return REDACTED
+    return bv.safe_text(value, None).replace("|", "\\|")
+
+
 def _ident(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
+
+
+def _ident_at(dir_fd: int, name: str) -> tuple[int, int] | None:
+    try:
+        return _ident(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+    except OSError:
+        return None
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -210,9 +254,16 @@ def _read_all(fd: int, limit: int) -> bytes | None:
 # File access below the pinned root (all through directory descriptors)
 # --------------------------------------------------------------------------
 
-def _open_dirs(root: bv.VaultRoot, parts: list[str], created: list[str] | None = None) -> int:
+def _open_dirs(root: bv.VaultRoot, parts: list[str], created: list | None = None) -> int:
     """Descriptor of the folder at parts below root, each step opened with O_NOFOLLOW.
-    With created, missing folders are made (and their paths appended to it)."""
+    With created, missing folders are made: right before each mkdir() the folder it is
+    made in must still be the one reached from the root (_reachable), and the parent's
+    descriptor is duplicated before it, so nothing after the mkdir() can fail before
+    (path, None, that dup) is appended to created; the lstat identity replaces None
+    right after. A rollback then removes the very folder it made, even when opening it
+    fails, and reports one whose identity could not be read (rollback-conflict). The
+    opened folder must be that folder and still be reached from the root; else
+    Outcome(apply_failed, target-moved)."""
     fd = os.dup(root.fd)
     try:
         for i, part in enumerate(parts):
@@ -221,15 +272,41 @@ def _open_dirs(root: bv.VaultRoot, parts: list[str], created: list[str] | None =
             except FileNotFoundError:
                 if created is None:
                     raise
-                os.mkdir(part, 0o755, dir_fd=fd)
-                created.append("/".join(parts[:i + 1]))
+                if not _reachable(root, parts[:i], fd):
+                    raise Outcome("apply_failed", [("target-moved", None)]) from None
+                parent = os.dup(fd)
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except BaseException:
+                    os.close(parent)
+                    raise
+                created.append(("/".join(parts[:i + 1]), None, parent))
+                made = _ident(os.stat(part, dir_fd=fd, follow_symlinks=False))
+                created[-1] = (created[-1][0], made, parent)
                 nxt = os.open(part, bv._DIR_FLAGS, dir_fd=fd)
+                if (_ident(os.fstat(nxt)) != made
+                        or not _reachable(root, parts[:i + 1], nxt)):
+                    os.close(nxt)
+                    raise Outcome("apply_failed", [("target-moved", None)]) from None
             os.close(fd)
             fd = nxt
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def _reachable(root: bv.VaultRoot, parts: list[str], fd: int) -> bool:
+    """The folder at parts, opened again from the pinned root one O_NOFOLLOW step at a
+    time, is the folder fd holds (st_dev, st_ino)."""
+    try:
+        fresh = _open_dirs(root, parts)
+    except OSError:
+        return False
+    try:
+        return _ident(os.fstat(fresh)) == _ident(os.fstat(fd))
+    finally:
+        os.close(fresh)
 
 
 def _sync_dir(fd: int) -> None:
@@ -301,7 +378,8 @@ class Dirs:
     def __init__(self, root: bv.VaultRoot):
         self.root = root
         self.fds: dict[tuple[str, ...], int] = {}
-        self.created: list[str] = []
+        # path, ident (None until read), parent fd
+        self.created: list[tuple[str, tuple[int, int] | None, int]] = []
 
     def get(self, parts: tuple[str, ...], create: bool = False) -> int | None:
         """The folder's descriptor; None when it does not exist (and create is False)."""
@@ -318,26 +396,64 @@ class Dirs:
         return self.fds[parts]
 
     def verify(self, parts: tuple[str, ...]) -> None:
-        try:
-            fresh = _open_dirs(self.root, list(parts))
-        except OSError:
-            raise Outcome("apply_failed", [("target-moved", None)]) from None
-        try:
-            same = _ident(os.fstat(fresh)) == _ident(os.fstat(self.fds[parts]))
-        finally:
-            os.close(fresh)
-        if not same:
+        """The folder at parts, opened again from the pinned root one O_NOFOLLOW step at
+        a time, must be the folder this transaction holds (st_dev, st_ino); else
+        Outcome(apply_failed, target-moved)."""
+        if parts not in self.fds and self.get(parts) is None:
+            raise Outcome("apply_failed", [("target-moved", None)])
+        if not _reachable(self.root, list(parts), self.fds[parts]):
             raise Outcome("apply_failed", [("target-moved", None)])
 
     def close(self) -> None:
         for fd in self.fds.values():
             os.close(fd)
         self.fds.clear()
+        for _, _, parent in self.created:
+            os.close(parent)
+        self.created.clear()
 
 
 def _split(rel: str) -> tuple[tuple[str, ...], str]:
     parts = rel.split("/")
     return tuple(parts[:-1]), parts[-1]
+
+
+def _staged_intact(dir_fd: int, tmp: str, fd: int, ident: tuple, data: bytes) -> bool:
+    """The temporary name still is the staged file (not through a symlink) and the file
+    still holds exactly data."""
+    try:
+        now = os.stat(tmp, dir_fd=dir_fd, follow_symlinks=False)
+        return _ident(now) == ident and _read_all(fd, len(data)) == data
+    except OSError:
+        return False
+
+
+def _restore_over(dir_fd: int, name: str, data: bytes, mode: int | None,
+                  expect: tuple) -> bool:
+    """Put data back at name, replacing what is there only while it still is the object
+    identified by expect (what this run's rename put there). The bytes are staged and
+    renamed into place like any write. True when name then holds them."""
+    tmp = TMP_PREFIX + secrets.token_hex(8)
+    ident = None
+    try:
+        fd = os.open(tmp, WRITE_FLAGS, 0o600, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        ident = _ident(os.fstat(fd))
+        _write_all(fd, data)
+        os.fchmod(fd, 0o644 if mode is None else mode)
+        os.fsync(fd)
+        if (_ident(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) != expect
+                or not _staged_intact(dir_fd, tmp, fd, ident, data)):
+            return False
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return _ident(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) == ident
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+        _unlink_own(dir_fd, tmp, ident)
 
 
 def _install(dirs: Dirs, rel: str, data: bytes, mode: int | None, before,
@@ -347,16 +463,25 @@ def _install(dirs: Dirs, rel: str, data: bytes, mode: int | None, before,
 
     The data is staged in a 0600 temporary file in the same folder (O_EXCL|O_NOFOLLOW),
     written, given its permission bits and synced. Right before the link or rename the
-    folder is verified, the name re-read, and on_staged(ident) is called with the staged
+    folder is verified, the name re-read, the temporary name checked to still be the
+    staged file with exactly data, and on_staged(ident, True) is called with the staged
     file's identity, so a journal knows what may be in place from then on and can undo
-    it whenever the run stops. Right after the link or rename, the name must be the
-    staged file (st_dev, st_ino) with exactly data (read through the still open
-    descriptor), and the folder is verified again and synced. The temporary name is
-    only ever removed while it is that file."""
+    it whenever the run stops (on_staged(ident, False) takes that back when link()
+    finds the name taken). Right after the link or rename, the name must be the staged
+    file (st_dev, st_ino) with exactly data (read through the still open descriptor);
+    if it is not, whatever the link or rename put there is taken away again at once (a
+    created name removed, a replaced file's original bytes put back) and the result is
+    staging-changed. Then the folder is verified again and synced. The temporary name
+    is only ever removed while it is the staged file. data larger than the validator's
+    1 MiB limit is refused (file-too-large) before anything is written: a file the
+    publisher cannot read back, it cannot verify or roll back."""
+    if len(data) > bv.MAX_FILE_BYTES:
+        raise Outcome("apply_failed", [("file-too-large", None)])
     folder, name = _split(rel)
     dir_fd = dirs.get(folder, create=before is None)
     if dir_fd is None:
         raise Outcome("apply_failed", [("file-error", None)])
+    dirs.verify(folder)  # nothing is staged in a folder moved out of the vault
     tmp = TMP_PREFIX + secrets.token_hex(8)
     fd = os.open(tmp, WRITE_FLAGS, 0o600, dir_fd=dir_fd)
     ident = None
@@ -367,22 +492,38 @@ def _install(dirs: Dirs, rel: str, data: bytes, mode: int | None, before,
         os.fsync(fd)
         dirs.verify(folder)
         now, _, now_ident = _read_at(dir_fd, name)
+        if before is None and now is not None:
+            raise Outcome("stale_hash", [("create-exists", None)])
+        if before is not None and (now != before[0] or now_ident != before[1]):
+            raise Outcome("stale_hash", [("target-changed", None)])
+        if not _staged_intact(dir_fd, tmp, fd, ident, data):
+            raise Outcome("apply_failed", [("staging-changed", None)])  # nothing moved yet
+        on_staged(ident, True)
         if before is None:
-            if now is not None:
-                raise Outcome("stale_hash", [("create-exists", None)])
-            on_staged(ident)
             try:
                 os.link(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd,
                         follow_symlinks=False)
             except FileExistsError:
+                on_staged(ident, False)  # nothing of this run is at the name
                 raise Outcome("stale_hash", [("create-exists", None)]) from None
         else:
-            if now != before[0] or now_ident != before[1]:
-                raise Outcome("stale_hash", [("target-changed", None)])
-            on_staged(ident)
             os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        placed = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        if _ident(placed) != ident or _read_all(fd, len(data)) != data:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            placed, links = _ident(st), st.st_nlink
+        except OSError:
+            placed, links = None, 0
+        if placed != ident or _read_all(fd, len(data)) != data:
+            # One look at the name decides. It is undone here only when it provably is
+            # what this run's move put there: the staged file itself, or (after link())
+            # a second name of the very file now at the temporary name, which keeps it.
+            # Anything else (a later replacement; whatever a rename() brought in) is left
+            # alone: the journal's rollback reports it and keeps the original bytes.
+            if before is None and placed is not None and (placed == ident or (
+                    links > 1 and placed == _ident_at(dir_fd, tmp))):
+                _unlink_own(dir_fd, name, placed)
+            elif before is not None and placed == ident:
+                _restore_over(dir_fd, name, before[0], mode, ident)
             raise Outcome("apply_failed", [("staging-changed", None)])
         dirs.verify(folder)
     finally:
@@ -431,33 +572,47 @@ class Journal:
         if current == data:
             return
 
-        def staged(new_ident):
-            entry.mine[new_ident] = data
-            entry.last = new_ident
+        last = entry.last
+
+        def staged(new_ident, placed):
+            if placed:
+                entry.mine[new_ident] = data
+                entry.last = new_ident
+            else:
+                entry.mine.pop(new_ident, None)
+                entry.last = last
 
         _install(self.dirs, rel, data, mode, None if current is None else (current, ident),
                  staged)
 
     def verify(self) -> None:
-        """Every file written still is the last file this run put there, unchanged."""
+        """Every file written still is the last file this run put there, unchanged, at
+        its path in the vault: each folder is first opened again from the pinned root
+        (Dirs.verify), so a folder moved away, with a copy put in its place, is
+        target-moved and never taken for success."""
         for rel, entry in self.entries.items():
             if entry.last is None:
                 continue
             folder, name = _split(rel)
+            self.dirs.verify(folder)
             current, _, ident = _read_at(self.dirs.get(folder), name)
             if ident != entry.last or current != entry.mine[ident]:
                 raise Outcome("apply_failed", [("target-changed", None)])
 
     def rollback(self) -> list[tuple[str, str]]:
         """Undo every write: a file this run created is removed, a file it replaced gets
-        its original bytes and permission bits back, created folders are removed. A file
-        that is no longer what this run wrote (someone else changed it) is left alone
-        and reported as rollback-conflict; any other failure as rollback-failed. Every
-        file is tried; returns [(path, rule)] for those that could not be undone."""
+        its original bytes and permission bits back, created folders are removed (only
+        while the name still is the folder this run made, st_dev and st_ino). A file
+        that is no longer what this run wrote (someone else changed it), or whose folder
+        is no longer the one reached from the pinned root, is left alone and reported as
+        rollback-conflict; any other failure as rollback-failed. Every file is tried;
+        returns [(path, rule)] for those that could not be undone."""
         problems = []
         for rel in reversed(list(self.entries)):
+            entry = self.entries[rel]
             try:
-                self._undo(rel, self.entries[rel])
+                self._undo(rel, entry)
+                continue
             except _Conflict:
                 problems.append((rel, "rollback-conflict"))
             except Outcome as o:
@@ -467,29 +622,50 @@ class Journal:
                 problems.append((rel, "rollback-conflict" if conflict else "rollback-failed"))
             except OSError:
                 problems.append((rel, "rollback-failed"))
-        for rel in reversed(self.dirs.created):
-            folder, name = _split(rel)
+            if entry.original is not None:
+                problems.append(self._save_original(entry))
+        for rel, made, parent in reversed(self.dirs.created):
+            _, name = _split(rel)
+            if made is None:  # made, but its identity could not be read: left alone
+                problems.append((rel, "rollback-conflict"))
+                continue
             try:
-                parent = self.dirs.get(folder)
-                if parent is not None:
-                    os.rmdir(name, dir_fd=parent)
+                try:
+                    now = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if _ident(now) != made:  # moved away or replaced: not this run's folder
+                    problems.append((rel, "rollback-conflict"))
+                    continue
+                os.rmdir(name, dir_fd=parent)
             except OSError as e:
                 if e.errno != errno.ENOENT:
                     conflict = e.errno in (errno.ENOTEMPTY, errno.EEXIST)
                     problems.append((rel, "rollback-conflict" if conflict
                                      else "rollback-failed"))
-            except Outcome:
-                problems.append((rel, "rollback-failed"))
         return problems
+
+    def _save_original(self, entry: _Entry) -> tuple[str, str]:
+        """Keep the original bytes of a file the rollback could not put back, in a new
+        file _meta/rollback-<random>.orig (create-only; never rolled back): (that path,
+        rollback-saved), or (_meta/, rollback-failed) when even that failed."""
+        rel = f"{META}/rollback-{secrets.token_hex(8)}.orig"
+        try:
+            _install(self.dirs, rel, entry.original, 0o600, None, lambda *_: None)
+        except (Outcome, OSError):
+            return META + "/", "rollback-failed"
+        return rel, "rollback-saved"
 
     def _undo(self, rel: str, entry: _Entry) -> None:
         if not entry.mine:
             return
         folder, name = _split(rel)
         dir_fd = self.dirs.get(folder)
+        if dir_fd is not None:
+            self.dirs.verify(folder)  # never write into a folder moved out of place
         current, _, ident = _read_at(dir_fd, name)
-        if ident == entry.ident and current == entry.original:
-            return  # never replaced (the failure came before the link or rename)
+        if current == entry.original and (ident == entry.ident or ident not in entry.mine):
+            return  # never replaced, or the original bytes are already back
         if ident is None or ident not in entry.mine or entry.mine[ident] != current:
             raise _Conflict(rel)
         if entry.original is None:
@@ -498,7 +674,7 @@ class Journal:
             _sync_dir(dir_fd)
         else:
             _install(self.dirs, rel, entry.original, entry.mode, (current, ident),
-                     lambda _ident: None)
+                     lambda *_: None)
 
     def close(self) -> None:
         self.dirs.close()
@@ -514,19 +690,22 @@ def _read_rel(root: bv.VaultRoot, rel: str) -> tuple[bytes | None, int | None, t
 
 
 def write_file(root: bv.VaultRoot, rel: str, data: bytes, expect: bytes | None) -> None:
-    """Replace (or create) one file outside a transaction (status lines, receipts): only
-    while it still holds exactly expect (None: absent). Raises Outcome or OSError."""
-    dirs = Dirs(root)
+    """Replace (or create) one file outside a proposal's transaction (status lines,
+    receipts): only while it still holds exactly expect (None: absent). It is a
+    one-file Journal, so a failed write is rolled back like any other: the original
+    stays at rel, or (when something else is there now) is kept in a
+    _meta/rollback-*.orig file. Raises Outcome or OSError, or RollbackFailed when the
+    rollback left rel alone."""
+    journal = Journal(root)
     try:
-        folder, name = _split(rel)
-        current, mode, ident = _read_at(dirs.get(folder), name)
-        if current != expect:
-            raise Outcome("stale_hash", [("target-changed", None)])
-        if current != data:
-            _install(dirs, rel, data, mode, None if current is None else (current, ident),
-                     lambda _ident: None)
+        journal.write(rel, data, expect=expect)
+    except BaseException:
+        problems = journal.rollback()
+        if problems:
+            raise RollbackFailed(problems) from None
+        raise
     finally:
-        dirs.close()
+        journal.close()
 
 
 # --------------------------------------------------------------------------
@@ -579,7 +758,9 @@ def recorded_events(data) -> list[dict]:
     for event in events if isinstance(events, list) else []:
         if isinstance(event, dict) and not bv.validate_schema(event, item):
             kept = {k: event[k] for k in ("event_id", "intake_path", "source_sha256")}
-            if any(bv.scan_privacy(v) for v in kept.values()):
+            if any(bv.private_name(v) for v in kept.values()):
+                if bv.private_name(kept["event_id"]) or bv.private_name(kept["source_sha256"]):
+                    continue  # never recorded at all
                 kept["intake_path"] = REDACTED
             out.append(kept)
     return out
@@ -629,12 +810,36 @@ def _op_rules(findings: list[bv.Finding]) -> list[tuple[str, int | None]]:
     return out
 
 
+# Line breaks other than \n and \r\n: a lone \r is a line ending to CommonMark (and to
+# the validator's frontmatter parser), and the rest are line boundaries to
+# str.splitlines() and some editors. Operation text holding one is refused before any
+# other check reads it, so no check can see one line where a renderer sees two.
+_ODD_BREAK_RE = re.compile("\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+OP_TEXT_KEYS = ("path", "heading", "text", "content", "old_text", "new_text")
+
+
+def _odd_break(value) -> bool:
+    return isinstance(value, str) and _ODD_BREAK_RE.search(value) is not None
+
+
+def _static_rules(ops: list | None) -> list[tuple[str, int]]:
+    """_own_rules plus the plan's checks that need no vault: appended text must be
+    inert (append-text)."""
+    return _own_rules(ops) + [
+        ("append-text", i) for i, op in enumerate(ops or [])
+        if isinstance(op, dict) and op.get("op") == "append_under_heading"
+        and isinstance(op.get("text"), str) and not append_text_safe(op["text"])]
+
+
 def _own_rules(ops: list | None) -> list[tuple[str, int]]:
-    """The publisher's own target rules: nothing may target _index/ (it is regenerated),
-    and a path must spell a category folder exactly (projects/, not Projects/) and
-    name each file one way only (no two spellings of one file in a proposal)."""
+    """The publisher's own target rules: no operation string may hold a line break other
+    than \n or \r\n (line-break), nothing may target _index/ (it is regenerated), and a
+    path must spell a category folder exactly (projects/, not Projects/) and name each
+    file one way only (no two spellings of one file in a proposal)."""
     out, seen = [], {}
     for i, op in enumerate(ops or []):
+        if isinstance(op, dict) and any(_odd_break(op.get(k)) for k in OP_TEXT_KEYS):
+            out.append(("line-break", i))
         if not (isinstance(op, dict) and isinstance(op.get("path"), str)):
             continue
         rel = op["path"].replace("\\", "/")
@@ -653,7 +858,9 @@ def _own_rules(ops: list | None) -> list[tuple[str, int]]:
 # --------------------------------------------------------------------------
 
 _SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_STATUS_LINE_RE = re.compile(r"(?im)^[ \t>*+-]*status[ \t]*:")
+# A status line after any prefix that is not a letter: list markers ('-', '1.', '1)'),
+# quote markers, emphasis, nesting of all of them.
+_STATUS_LINE_RE = re.compile(r"(?im)^[^a-z\n]*status[ \t*_`~]*:")
 _UNSAFE_APPEND_RE = re.compile(r"^ {0,3}(?:-{3}|\+{3}|={2}|#{1,6}(?:[ \t]|$))")
 
 
@@ -674,9 +881,13 @@ def _markup_findings(body: str) -> Counter:
 
 
 def append_text_safe(text: str) -> bool:
-    """True when appended text is inert: no line that could close frontmatter, start
-    or underline a heading, open a fence, or hold HTML, a comment or '%%'."""
-    lines = text.replace("\r\n", "\n").split("\n")
+    """True when appended text is inert: no line break but \n or \r\n, and no line that
+    could close frontmatter, start or underline a heading, open a fence, or hold HTML, a
+    comment or '%%'."""
+    if _odd_break(text):
+        return False
+    text = text.replace("\r\n", "\n")
+    lines = text.split("\n")
     if any(_UNSAFE_APPEND_RE.match(line) or _SETEXT_RE.match(line) for line in lines):
         return False
     if bv._fence_like_ranges(lines) or any(bv._CONTAINER_FENCE_RE.match(ln) for ln in lines):
@@ -697,19 +908,27 @@ def apply_text_op(text: str, op: dict, i: int) -> str:
 def _append(text: str, op: dict, i: int) -> str:
     """append_under_heading: the heading is matched as a CommonMark ATX heading (level
     and title) in the body only, never in frontmatter or code. A target with a Setext
-    heading or an unclosed fence is refused (its sections are not certain). The text
-    goes after the last non-blank line of the section, which ends at the next heading
-    of the same or a higher level; the body must get no new hidden-markup finding."""
+    heading, an unclosed fence or a lone \r is refused (its sections are not certain).
+    Lines are split at \n with any \r of a \r\n ending kept on its line, so a target
+    mixing \n and \r\n is read line for line as the validator reads it. The text goes
+    after the last non-blank line of the section, which ends at the next heading of the
+    same or a higher level, with that line's ending; the body must get no new
+    hidden-markup finding."""
     want = bv.atx_heading(op["heading"].strip())
     if want is None or not want[1]:
         raise Outcome("apply_failed", [("heading-count", i)])
-    nl = "\r\n" if "\r\n" in text else "\n"
-    lines = text.split(nl)
+    if _odd_break(op["text"]):
+        raise Outcome("invalid", [("append-text", i)])
+    if _odd_break(text):  # a lone \r: the parser's lines and ours would differ
+        raise Outcome("apply_failed", [("target-markup", i)])
+    raw = text.split("\n")  # each line keeps its own \r of a \r\n ending
+    lines = [line[:-1] if line.endswith("\r") else line for line in raw]
     try:
         _, _, body_line = bv.parse_frontmatter(text)
     except bv.FrontmatterError:
         raise Outcome("apply_failed", [("frontmatter", i)]) from None
-    head, body = lines[:body_line - 1], lines[body_line - 1:]
+    head, body = raw[:body_line - 1], lines[body_line - 1:]
+    raw_body = raw[body_line - 1:]
     code = bv._code_lines(body)
     if any(end is None for _, end in bv._fence_ranges(body)):
         raise Outcome("apply_failed", [("target-markup", i)])
@@ -737,7 +956,9 @@ def _append(text: str, op: dict, i: int) -> str:
     new_body = body[:last + 1] + added + body[last + 1:]
     if _markup_findings("\n".join(new_body)) - _markup_findings("\n".join(body)):
         raise Outcome("invalid", [("append-text", i)])
-    return nl.join(head + new_body)
+    cr = "\r" if raw_body[last].endswith("\r") else ""  # the line ending used there
+    return "\n".join(head + raw_body[:last + 1] + [a + cr for a in added]
+                     + raw_body[last + 1:])
 
 
 def _new_privacy(old: bytes | None, new: bytes) -> list[str]:
@@ -748,13 +969,13 @@ def _new_privacy(old: bytes | None, new: bytes) -> list[str]:
         if data is None:
             return set()
         text = data.decode("utf-8", errors="replace")
-        found = {name for _, name in bv.scan_privacy(text)}
+        found = {name for _, name in bv.scan_privacy(text, windows=True)}
         try:
             front, _, _ = bv.parse_frontmatter(text)
         except bv.FrontmatterError:
             front = None
         for value in bv._string_values(front) if isinstance(front, dict) else []:
-            found |= {name for _, name in bv.scan_privacy(value)}
+            found |= {name for _, name in bv.scan_privacy(value, windows=True)}
         return found
     return sorted(names(new) - names(old))
 
@@ -784,7 +1005,9 @@ def _hold_reasons(data: dict, ops: list, levels: list[str], approval: dict) -> l
     if "status_change" in conditions:
         for i, op in enumerate(ops):
             texts = [op.get(k) for k in ("old_text", "new_text", "text", "content")]
-            if any(isinstance(t, str) and _STATUS_LINE_RE.search(t) for t in texts):
+            # every line break counts here, so a status line after a lone \r is seen too
+            if any(isinstance(t, str) and _STATUS_LINE_RE.search(_ODD_BREAK_RE.sub("\n", t))
+                   for t in texts):
                 reasons.append(("hold-status-change", i))
     return reasons
 
@@ -794,8 +1017,9 @@ def _hold_reasons(data: dict, ops: list, levels: list[str], approval: dict) -> l
 # --------------------------------------------------------------------------
 
 def _md_files(root: bv.VaultRoot, parts: tuple[str, ...]) -> list[str]:
-    """Every Markdown file below the folder. A folder that cannot be listed fails the
-    proposal (index-unreadable): an index is never written from a partial listing."""
+    """Every Markdown file below the folder. A folder that cannot be listed, or an entry
+    that cannot be inspected, fails the proposal (index-unreadable): an index is never
+    written from a partial listing."""
     try:
         entries = bv._list_dir(root, parts)
     except FileNotFoundError:
@@ -809,6 +1033,8 @@ def _md_files(root: bv.VaultRoot, parts: tuple[str, ...]) -> list[str]:
         if name.startswith("."):
             continue
         rel = "/".join(parts + (name,))
+        if kind == "error":  # could not be inspected: never left out of an index quietly
+            raise Outcome("apply_failed", [("index-unreadable", None)])
         if kind == "dir":
             out += _md_files(root, parts + (name,))
         elif kind == "file" and name.endswith(".md"):
@@ -824,9 +1050,13 @@ def _link_text(title: str) -> str:
 def render_index(root: bv.VaultRoot, category: str) -> bytes:
     """_index/<category>.md in the template's format: one wiki link per note below the
     category folder, sorted by path, shown with the note's frontmatter title (the file
-    name when there is none, or when the title matches a privacy pattern)."""
+    name when there is none, or when the title matches a privacy pattern). A note whose
+    path matches one fails the proposal (index-private): a link needs the real path,
+    and it is never copied into an index."""
     entries = []
     for rel in sorted(_md_files(root, (category,))):
+        if bv.private_name(rel) or bv.private_name(rel[:-3]):  # the link drops .md
+            raise Outcome("apply_failed", [("index-private", None)])
         text, _ = bv._read_text_nofollow(rel, rel, root)
         title = None
         if text is not None:
@@ -836,9 +1066,12 @@ def render_index(root: bv.VaultRoot, category: str) -> bytes:
                 data = None
             if isinstance(data, dict) and isinstance(data.get("title"), str):
                 title = _link_text(data["title"])
-        if title and bv.scan_privacy(title):
-            title = None
-        entries.append(f"- [[{rel[:-3]}|{title or rel.rsplit('/', 1)[-1][:-3]}]]")
+        line = f"- [[{rel[:-3]}|{title}]]" if title else None
+        if line is None or bv.private_name(line):  # checked as rendered
+            line = f"- [[{rel[:-3]}|{rel.rsplit('/', 1)[-1][:-3]}]]"
+            if bv.private_name(line):
+                raise Outcome("apply_failed", [("index-private", None)])
+        entries.append(line)
     name = category.replace("-", " ").capitalize()
     head = (f"---\ntitle: {name} index\ntype: index\ncategory: {category}\ngenerated: true\n"
             f"---\n\n# {name}\n\nGenerated by the publisher. Do not edit by hand.\n\n"
@@ -846,27 +1079,36 @@ def render_index(root: bv.VaultRoot, category: str) -> bytes:
     return (head + ("".join(e + "\n" for e in entries) or "\n")).encode("utf-8")
 
 
-def render_receipts(records: list[dict], limit: int = RECEIPTS_MAX_BYTES) -> bytes:
+def render_receipts(records: list[dict], limit: int = RECEIPTS_MAX_BYTES,
+                    trusted: set[int] | None = None) -> bytes:
     """intake/RECEIPTS.md from the ledger: one row per intake event, the first applied
-    record for it, else its latest record; rows sorted by intake path and event id. When
-    the rows would pass limit bytes, the rows of the oldest records are left out (the
-    ledger keeps them all) and a line says how many."""
-    chosen: dict[str, tuple[int, dict, dict]] = {}
+    record for it, else its latest record; rows sorted by intake path and event id. With
+    trusted (indexes of applied records bound to their files), any other applied record
+    is only a latest record, so a later held one is shown instead. Every
+    cell goes through _cell (a private value, even in an old ledger record, is shown as
+    REDACTED) and a long note is cut, so no row comes near the validator's line limit.
+    When the rows would pass limit bytes, the rows of the oldest records are left out
+    (the ledger keeps them all) and a line says how many."""
+    chosen: dict[str, tuple[int, dict, dict, bool]] = {}
     for n, record in enumerate(records):
+        applied = record["status"] == "applied" and (trusted is None or n in trusted)
         for event in record.get("events", []):
             key = event["event_id"]
             held = chosen.get(key)
-            if held is None or held[1]["status"] != "applied":
-                chosen[key] = (n, record, event)
+            if held is None or not held[3]:
+                chosen[key] = (n, record, event, applied)
     rows = []
-    for n, record, event in chosen.values():
-        note = ", ".join(record.get("rules", []))
+    for n, record, event, _ in chosen.values():
+        note = ", ".join(_cell(rule) for rule in record.get("rules", []))
         if record.get("approved_by"):
-            note = ("approved by " + record["approved_by"] + ("; " + note if note else ""))
+            note = ("approved by " + _cell(record["approved_by"]) + ("; " + note if note else ""))
+        if len(note) > RECEIPT_NOTE_CHARS:
+            note = note[:RECEIPT_NOTE_CHARS].rsplit(", ", 1)[0] + ", ... (see the ledger)"
+        cells = [_cell(event["event_id"]), _cell(event["intake_path"]),
+                 _cell(event["source_sha256"]), _cell(record["status"]),
+                 _cell(record.get("proposal_id")), _cell(record["ts"]), note]
         rows.append((n, event["intake_path"], event["event_id"],
-                     f"| {event['event_id']} | {event['intake_path']} | "
-                     f"{event['source_sha256']} | {record['status']} | "
-                     f"{record.get('proposal_id') or ''} | {record['ts']} | {note} |\n"))
+                     "| " + " | ".join(cells) + " |\n"))
     budget = limit - len(RECEIPTS_HEADER.encode("utf-8")) - 200
     kept, used = [], 0
     for row in sorted(rows, key=lambda r: -r[0]):  # newest records first
@@ -891,12 +1133,14 @@ _RULE_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _PROPOSAL_PATH_RE = re.compile(r"intake/proposals/[^/\\]+\.md")
 RECORD_KEYS = {"ts", "proposal_id", "proposal_path", "status", "ops", "rules", "events"}
-RECORD_OPTIONAL = {"proposal_sha256", "approved_by"}
+RECORD_OPTIONAL = {"proposal_sha256", "approved_by", "proposal_ref"}
 
 
 def _valid_event(event) -> bool:
     if not isinstance(event, dict) or set(event) != {"event_id", "intake_path",
                                                      "source_sha256"}:
+        return False
+    if not all(isinstance(v, str) for v in event.values()):
         return False
     item = bv.load_schema("proposal")["properties"]["source_events"]["items"]
     if event["intake_path"] == REDACTED:
@@ -905,17 +1149,26 @@ def _valid_event(event) -> bool:
 
 
 def _valid_record(record) -> bool:
-    """A complete ledger record, every field of the documented type and shape."""
+    """A complete ledger record, every field of the documented type and shape. An
+    applied record must be one the publisher can have written: the applied file's
+    proposal_sha256, at least one operation and at least one event (a proposal has
+    both), so a hand-made record cannot mark a proposal applied."""
     if not isinstance(record, dict):
         return False
     keys = set(record)
     if not RECORD_KEYS <= keys or keys - RECORD_KEYS - RECORD_OPTIONAL:
         return False
     pid, path, sha = record["proposal_id"], record["proposal_path"], record.get("proposal_sha256")
+    if record["status"] == "applied" and (sha is None or not record["events"]
+                                          or record["ops"] in (0, False)):
+        return False
     return (isinstance(record["ts"], str) and bool(_TS_RE.fullmatch(record["ts"]))
             and (pid is None or _slug(pid) == pid)
             and (path is None or (isinstance(path, str) and _recordable_path(path) == path))
             and (sha is None or (isinstance(sha, str) and bool(_HEX64_RE.fullmatch(sha))))
+            and ("proposal_ref" not in record or (
+                path is None and isinstance(record["proposal_ref"], str)
+                and bool(_HEX64_RE.fullmatch(record["proposal_ref"]))))
             and record["status"] in STATUSES
             and type(record["ops"]) is int and record["ops"] >= 0
             and isinstance(record["rules"], list)
@@ -967,11 +1220,16 @@ def load_ledger(root: bv.VaultRoot) -> list[dict]:
     return records
 
 
+class LedgerNotSynced(OSError):
+    """The record is in the ledger, but _meta/ could not be synced afterwards."""
+
+
 def append_ledger(root: bv.VaultRoot, record: dict) -> None:
     """Append one record as one line ending in a newline (O_APPEND|O_NOFOLLOW; writes
     are repeated until the whole line is out), then fsync. The ledger must be a regular
     file with one link. On a failed write the file is cut back to its old size, so no
-    partial line stays. Raises OSError."""
+    partial line stays. Raises OSError; LedgerNotSynced when only the final sync of
+    _meta/ failed (the record was written)."""
     line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     dir_fd = _open_dirs(root, ["_meta"])
     try:
@@ -991,7 +1249,10 @@ def append_ledger(root: bv.VaultRoot, record: dict) -> None:
                 raise
         finally:
             os.close(fd)
-        _sync_dir(dir_fd)
+        try:
+            _sync_dir(dir_fd)
+        except OSError as e:
+            raise LedgerNotSynced(e.errno, "the ledger folder could not be synced") from None
     finally:
         os.close(dir_fd)
 
@@ -1094,10 +1355,15 @@ class Publisher:
         self.approve_path = approve_path
         self.approved_by = approved_by
         self.schema = bv.load_schema("proposal")
-        self.applied_ids = {r["proposal_id"] for r in records
-                            if r["status"] == "applied" and r["proposal_id"] is not None}
-        self.applied_events = {e["event_id"] for r in records if r["status"] == "applied"
-                               for e in r["events"]}
+        # Filled by note_applied_files from the applied records bound to their files.
+        self.applied_ids: set[str] = set()
+        self.applied_events: set[str] = set()
+        self.bound: set[tuple[str, str]] = set()  # (path, sha256) of bound applied files
+        self.trusted: set[int] = set()  # ledger indexes of bound (and new) applied records
+        self.unrecorded_ids: set[str] = set()
+        self.unrecorded_events: set[str] = set()
+        self.unbound_files: dict[str, list] = {}  # status: applied file -> rules ([]: valid)
+        self.rollback_problems: list = []  # set by record when a status write was undone
 
     # -- discovery ----------------------------------------------------------
 
@@ -1137,19 +1403,79 @@ class Publisher:
         return Loaded(rel, raw, text, data, [])
 
     def note_applied_files(self, loaded: list[Loaded]) -> None:
-        """Proposals whose status line says applied count as applied for duplicate
-        detection even without a ledger record (the status line is the commit marker)."""
+        """Bind the ledger's applied records to the proposal files. A record counts for
+        duplicate detection only when its file (proposal_path, or proposal_ref for a
+        path recorded as null) holds a status: applied file whose bytes hash to its
+        proposal_sha256, whose own proposal_id, events and operation count are the
+        record's, and which is itself a valid proposal (the validator finds nothing,
+        and none of the publisher's own static rules apply); a record that names such a
+        file but disagrees with it refuses the run (ledger-invalid). A record whose file
+        is gone, changed or invalid cannot be trusted: its proposal_id and events are not
+        taken as applied, and another proposal sharing any of them is held for a human
+        (hold-unrecorded-applied), never skipped.
+
+        A status: applied file that no applied record is bound to (a crash between the
+        commit and its receipt, a status that was simply typed in, or a copy under
+        another name) is never trusted as applied either: when it is a fully valid
+        proposal, its proposal_id and events are noted the same way; either way it is
+        reported on every run (process) and never skipped silently."""
+        rules_of: dict[str, list] = {}
+
+        def rules(item: Loaded) -> list:
+            if item.rel not in rules_of:
+                rules_of[item.rel] = item.rules or (_op_rules(bv.validate_proposal_file(
+                    item.rel, item.text, self.schema, self.config, self.root))
+                    + _static_rules(operations_of(item.text)))
+            return rules_of[item.rel]
+
+        files = {_file_key(item.rel): item for item in loaded if item.raw is not None}
+        for n, record in enumerate(self.records):
+            if record["status"] != "applied":
+                continue
+            item = files.get(_record_key(record))
+            sha = record["proposal_sha256"]
+            if item is not None and _sha256(item.raw) == sha:
+                ops = operations_of(item.text) if item.text is not None else None
+                if (item.data is None or item.data.get("status") != "applied"
+                        or _slug(item.data.get("proposal_id")) != record["proposal_id"]
+                        or recorded_events(item.data) != record["events"]
+                        or ops is None or len(ops) != record["ops"]):
+                    raise Fatal([_finding("ledger-invalid", "an applied ledger record does"
+                                          " not match its proposal file", item.rel)])
+                if not rules(item):
+                    self.bound.add((item.rel, sha))
+                    self.trusted.add(n)
+                    if record["proposal_id"] is not None:
+                        self.applied_ids.add(record["proposal_id"])
+                    self.applied_events.update(e["event_id"] for e in record["events"])
+                    continue
+            if record["proposal_id"] is not None:
+                self.unrecorded_ids.add(record["proposal_id"])
+            self.unrecorded_events.update(e["event_id"] for e in record["events"])
         for item in loaded:
-            if item.data is not None and item.data.get("status") == "applied":
-                pid = item.data.get("proposal_id")
-                if isinstance(pid, str):
-                    self.applied_ids.add(pid)
-                self.applied_events.update(_event_ids(item.data))
+            if (item.data is None or item.data.get("status") != "applied"
+                    or (item.rel, _sha256(item.raw)) in self.bound):
+                continue
+            self.unbound_files[item.rel] = rules(item)
+            if not rules(item):
+                self.unrecorded_ids.add(item.data["proposal_id"])
+                self.unrecorded_events.update(_event_ids(item.data))
+
+    def unrecorded_overlap(self, data: dict) -> bool:
+        return (data.get("proposal_id") in self.unrecorded_ids
+                or not self.unrecorded_events.isdisjoint(_event_ids(data)))
+
+    def was_held(self, rel: str, pid) -> bool:
+        """True when a held receipt exists for this proposal file or proposal_id."""
+        key = _file_key(rel)
+        return any(r["status"] == "held" and (_record_key(r) == key or (
+            r["proposal_id"] is not None and r["proposal_id"] == pid)) for r in self.records)
 
     def last_held_sha(self, rel: str) -> str | None:
         """proposal_sha256 of the newest held record for this proposal file."""
+        key = _file_key(rel)
         for record in reversed(self.records):
-            if record["proposal_path"] == rel and record["status"] == "held":
+            if _record_key(record) == key and record["status"] == "held":
                 return record.get("proposal_sha256")
         return None
 
@@ -1167,6 +1493,13 @@ class Publisher:
             result.rules = item.rules
             return result
         status = item.data.get("status")
+        if status == "applied" and item.rel in self.unbound_files:
+            # Reported, never recorded or re-marked: a human checks it.
+            rules = self.unbound_files[item.rel]
+            result.status = "invalid" if rules else "held"
+            result.rules = rules or [("hold-unrecorded-applied", None)]
+            result.record = False
+            return result
         if status in ("applied", "rejected"):
             return None  # done
         approved = self.approve_path == item.rel
@@ -1194,6 +1527,10 @@ class Publisher:
             raise Outcome("invalid", [("status-line", None)])
         if data.get("status") == "held" and not approved:
             raise Outcome("held", holds or [("awaiting-approval", None)])
+        if not holds and not approved and self.was_held(item.rel, pid):
+            # Held once: a changed copy (status set back to pending, say) is held again,
+            # never applied without a human.
+            holds.append(("hold-after-hold", None))
         if holds and not approved:
             raise Outcome("held", holds)
         if not self.dry_run:
@@ -1213,7 +1550,10 @@ class Publisher:
             raise Outcome("stale_hash" if stale else "invalid", rules)
         self.check_sources(item.data)
         plan = self.plan(ops)
-        return plan, _hold_reasons(item.data, ops, claim_levels(item.text), config["approval"])
+        holds = _hold_reasons(item.data, ops, claim_levels(item.text), config["approval"])
+        if self.unrecorded_overlap(item.data):
+            holds.append(("hold-unrecorded-applied", None))
+        return plan, holds
 
     def check_sources(self, data: dict) -> None:
         """Every cited intake file must hash to its source_sha256 right now."""
@@ -1253,6 +1593,8 @@ class Publisher:
                     after = apply_text_op(text, op, i).encode("utf-8")
             except UnicodeEncodeError:
                 raise Outcome("invalid", [("encoding", i)]) from None
+            if len(after) > bv.MAX_FILE_BYTES:  # the validator (and a rollback) could not
+                raise Outcome("apply_failed", [("file-too-large", i)])  # read it back
             private = _new_privacy(original, after)
             if private:
                 raise Outcome("invalid", [("privacy-" + private[0], i)])
@@ -1312,7 +1654,8 @@ class Publisher:
     def record(self, result: Result, item: Loaded) -> None:
         """Mark the proposal (held, or rejected after a failure) and append the receipt.
         A result identical to the last one recorded for the same unchanged file (same
-        sha256) is not repeated. Raises OSError when the ledger cannot be written."""
+        sha256, or both unreadable at the same recorded path), status line outcome
+        included, is not repeated. Raises OSError when the ledger cannot be written."""
         if result.status == "applied":
             if result.proposal_id is not None:
                 self.applied_ids.add(result.proposal_id)
@@ -1321,17 +1664,13 @@ class Publisher:
             return
         rules = [rule for rule, _ in result.rules]
         path = _recordable_path(result.path)
-        last = next((r for r in reversed(self.records)
-                     if (path is not None and r["proposal_path"] == path)
-                     or (path is None and result.sha is not None
-                         and r.get("proposal_sha256") == result.sha)), None)
-        if (result.status != "applied" and last is not None and result.sha is not None
-                and last.get("proposal_sha256") == result.sha
-                and last["status"] == result.status
-                and [r for r in last["rules"] if r != "status-not-updated"] == rules):
-            return
+        key = _file_key(result.path)
+        last = next((r for r in reversed(self.records) if _record_key(r) == key), None)
         final = result.final_sha if result.status == "applied" else result.sha
+        lost = None
         if result.status != "applied" and item.text is not None:
+            # Tried on every run, also when the result repeats the last receipt: a status
+            # that could not be written before (status-not-updated) is written now.
             marked = with_status(item.text, "held" if result.status == "held" else "rejected")
             try:
                 if marked is None:
@@ -1341,12 +1680,34 @@ class Publisher:
                 final = _sha256(data)
             except (OSError, Outcome):
                 rules.append("status-not-updated")
+            except RollbackFailed as e:
+                # The proposal file is not what this run left there: never a plain
+                # result. Recorded, then the run stops with the rollback findings.
+                rules.append("status-not-updated")
+                result.rules.append(("status-not-updated", None))
+                lost = self.rollback_problems = e.problems
+        if (lost is None and result.status != "applied" and last is not None
+                and last.get("proposal_sha256") == result.sha
+                and (result.sha is not None or path is not None)
+                and last["status"] == result.status and last["rules"] == rules):
+            return  # the same result for the same bytes, and the status line as before
         entry = {"ts": _now(), "proposal_id": result.proposal_id, "proposal_path": path,
                  "proposal_sha256": final, "status": result.status, "ops": result.ops,
                  "rules": rules, "events": result.events}
+        if path is None:
+            entry["proposal_ref"] = _path_ref(result.path)
         if result.approved_by is not None:
             entry["approved_by"] = result.approved_by
-        append_ledger(self.root, entry)
+        if result.status == "applied":
+            self.trusted.add(len(self.records))  # this run's own, verified commit
+        try:
+            append_ledger(self.root, entry)
+        except LedgerNotSynced:
+            self.records.append(entry)  # it is in the file, only its durability is unsure
+            raise
+        except BaseException:
+            self.trusted.discard(len(self.records))
+            raise
         self.records.append(entry)
 
     def write_receipts(self) -> None:
@@ -1354,7 +1715,7 @@ class Publisher:
         OSError."""
         if RECEIPTS not in self.config.get("publisher_generated", []):
             return
-        data = render_receipts(self.records)
+        data = render_receipts(self.records, trusted=self.trusted)
         original = _read_rel(self.root, RECEIPTS)[0]
         if original != data:
             write_file(self.root, RECEIPTS, data, expect=original)
@@ -1433,27 +1794,48 @@ def publish(args) -> tuple[list[Result], list[bv.Finding]]:
             os.close(lock_fd)
 
 
+ROLLBACK_MESSAGES = {
+    "": "this file could not be rolled back (someone else changed it, or the restore"
+        " failed); check it before running again",
+    "rollback-saved": "the original bytes of a file the rollback had to leave alone are kept"
+                      " in this file; compare and restore by hand, then delete it",
+}
+
+
 def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
     results: list[Result] = []
     findings: list[bv.Finding] = []
+    def rollback_findings(problems: list) -> list[bv.Finding]:
+        return [_problem(rule, ROLLBACK_MESSAGES.get(rule, ROLLBACK_MESSAGES[""]), path)
+                for path, rule in problems]
+
     for item in loaded:
         try:
             result = publisher.process(item)
         except RollbackFailed as e:
             results.append(Result(item.rel, "apply_failed", rules=[("rollback-failed", None)]))
-            findings += [_problem(rule, "this file could not be rolled back (someone else"
-                                  " changed it, or the restore failed); check it before"
-                                  " running again", path) for path, rule in e.problems]
+            findings += rollback_findings(e.problems)
             return results, findings  # the vault is not known to be consistent: stop
         if result is None:
             continue
         results.append(result)
+        if not result.record:
+            continue
         try:
             publisher.record(result, item)
+        except LedgerNotSynced as e:
+            findings.append(_problem("ledger-sync-failed", "the receipt was written to the"
+                                     f" ledger, but _meta/ could not be synced"
+                                     f" ({_errno_name(e)}); it may not survive a crash. Run"
+                                     " again to confirm it", LEDGER))
         except OSError as e:
             findings.append(_problem("ledger-write-failed", "the receipt could not be"
                                      f" written to the ledger ({_errno_name(e)}); the result"
                                      " above is not recorded", LEDGER))
+        # A status line write that was undone and left the proposal file changed: the
+        # vault is not known to be consistent, so the run stops here too.
+        findings += rollback_findings(publisher.rollback_problems)
+        if findings:
             return results, findings
     if not dry_run:
         try:
@@ -1461,6 +1843,8 @@ def _run(publisher: Publisher, loaded: list[Loaded], dry_run: bool):
         except (OSError, Outcome):
             findings.append(_problem("receipts-failed", "intake/RECEIPTS.md could not be"
                                      " written; the ledger has every receipt", RECEIPTS))
+        except RollbackFailed as e:
+            findings += rollback_findings(e.problems)
     return results, findings
 
 
