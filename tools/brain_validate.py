@@ -26,6 +26,7 @@ from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import unquote
 
 SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schemas"
 
@@ -2779,7 +2780,77 @@ def _code_lines(lines: list[str]) -> list[bool]:
     return flags
 
 
-def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
+EXCLUDED_DIRS = frozenset({
+    "intake", "raw", "templates", "_setup", "_meta", "output", "drafts",
+    "maintenance", "history", "archive",
+})
+_PRIVACY_STEP = "Run brain_lint_privacy.py separately for privacy findings."
+
+
+def excluded_directory(part: str) -> bool:
+    """Shared boundary for local retrieval and the existing-vault profile."""
+    name = unicodedata.normalize("NFKC", part).casefold().strip()
+    return name.startswith((".", "_")) or name in EXCLUDED_DIRS
+
+
+def _excluded(rel: str) -> bool:
+    # Generated top-level indexes remain navigable by path, never by basename.
+    parts = rel.split("/")[:-1]
+    if parts and parts[0] == "_index":
+        parts = parts[1:]
+    return any(excluded_directory(part) for part in parts)
+
+
+class _ExistingLinks:
+    """Read-only file lookup, independent of the publisher's path and schema checks.
+
+    Index qualified paths and bare names separately. Excluded directories never
+    compete with canonical files, even if the referenced file exists.
+    """
+
+    def __init__(self, files: list[str]):
+        self.paths: dict[str, list[str]] = {}
+        self.names: dict[str, list[str]] = {}
+        self.outside: set[str] = set()
+        for rel in files:
+            path = unicodedata.normalize("NFC", rel)
+            if _excluded(rel):
+                # Distinguish an out-of-scope reference from a completely missing
+                # name, without treating the excluded file as a valid destination.
+                name = posixpath.basename(path).casefold()
+                self.outside.update((name, name.removesuffix(".md")))
+                continue
+            for key in (path, path[:-3]) if path.casefold().endswith(".md") else (path,):
+                self.paths.setdefault(key.casefold(), []).append(key)
+                if "/" in path and not path.startswith("_index/"):
+                    self.names.setdefault(posixpath.basename(key).casefold(), []).append(key)
+
+    def check(self, rel: str, ln: int, index: int, target: str) -> list[Finding]:
+        # No raw link text or candidates in diagnostics: either could contain private data.
+        label = f"wiki link #{index} on this line"
+        target = unicodedata.normalize("NFC", unquote(target)).replace("\\", "/")
+        parent = posixpath.dirname(unicodedata.normalize("NFC", rel))
+        local = posixpath.normpath(posixpath.join(parent, target))
+        for key, table in ((target, self.paths), (local, self.paths), (target, self.names)):
+            matches = table.get(key.casefold(), [])
+            if not matches:
+                continue
+            if len(matches) > 1:
+                return [Finding(rel, ln, "ambiguous-link",
+                                f"{label} is ambiguous; specify the exact vault-relative path")]
+            actual = matches[0] if table is self.paths else posixpath.basename(matches[0])
+            if key != actual:
+                return [Finding(rel, ln, "link-case",
+                                f"{label} differs from the file's capitalization", "warning")]
+            return []
+        if target.casefold() in self.outside or _excluded(local) and not local.startswith("../"):
+            return [Finding(rel, ln, "excluded-link",
+                            f"{label} points outside the navigation scope", "warning")]
+        return [Finding(rel, ln, "broken-link",
+                        f"{label} has no target; check the file path before the display alias")]
+
+
+def _link_findings(rel: str, text: str, files: set[str] | _ExistingLinks) -> list[Finding]:
     """Every [[target]], [[target|text]] or [[target#heading]] must name a vault file
     (vault-relative, with or without .md). Code blocks and inline code are skipped."""
     findings = []
@@ -2790,7 +2861,10 @@ def _link_findings(rel: str, text: str, files: set[str]) -> list[Finding]:
         line = _mask_inline_code(line)
         for index, link in enumerate(_WIKI_LINK_RE.finditer(line), 1):
             target = link.group(1).split("|", 1)[0].split("#", 1)[0].strip().rstrip("\\").strip()
-            if target and target not in files and target + ".md" not in files:
+            if isinstance(files, _ExistingLinks):
+                if target and (not link.start() or line[link.start() - 1] != "\\"):
+                    findings += files.check(rel, ln, index, target)
+            elif target and target not in files and target + ".md" not in files:
                 findings.append(Finding(
                     rel, ln, "broken-link",
                     f"wiki link #{index} on this line does not resolve to a vault file"
@@ -2850,7 +2924,8 @@ def _check_intake_entry(root: VaultRoot, rel: str, sub: list[str], config: dict 
                     "warning")] + validate_intake_file(rel, text, schemas["intake"])
 
 
-def _check_vault_file(root: VaultRoot, rel: str, files: set[str], config: dict | None,
+def _check_vault_file(root: VaultRoot, rel: str, files: set[str] | _ExistingLinks,
+                      config: dict | None,
                       schemas: dict, examples: bool, events: dict | None = None) -> list[Finding]:
     parts = rel.split("/")
     if _is_intake(parts[0]):
@@ -2866,7 +2941,9 @@ def _check_vault_file(root: VaultRoot, rel: str, files: set[str], config: dict |
     try:
         data, _, _ = parse_frontmatter(text)
     except FrontmatterError as e:
-        findings.append(Finding(rel, e.line, "frontmatter", e.msg))
+        message = ("unsupported or malformed frontmatter"
+                   if isinstance(files, _ExistingLinks) else e.msg)
+        findings.append(Finding(rel, e.line, "frontmatter", message))
         parse_failed = True
     lines = _normalize(text).split("\n")
 
@@ -2893,7 +2970,24 @@ def _check_vault_file(root: VaultRoot, rel: str, files: set[str], config: dict |
     return findings + _link_findings(rel, text, files)
 
 
-def validate_vault(root) -> list[Finding]:
+def _existing_vault(root: VaultRoot) -> list[Finding]:
+    """Navigation and note structure only. No inbox, proposal or publisher checks."""
+    walk = _walk_vault(root)
+    links = _ExistingLinks(walk.files)
+    findings = list(walk.findings)
+    findings.extend(symlink_finding(path, False) for path in walk.links)
+    for rel in walk.files:
+        if _excluded(rel) or not rel.endswith(".md"):
+            continue
+        try:
+            findings += _check_vault_file(root, rel, links, None, {}, False)
+        except Exception as e:
+            findings.append(Finding(rel, 1, "file-error",
+                                    f"unexpected {type(e).__name__} while checking this file"))
+    return sort_findings(findings)
+
+
+def validate_vault(root, *, profile: str = "default") -> list[Finding]:
     """Validate a vault (or an examples root holding only intake/). Paths are vault-relative.
 
     A symlinked vault root is refused exactly as on the command line: one symlink
@@ -2909,6 +3003,10 @@ def validate_vault(root) -> list[Finding]:
         return [Finding(".", 1, "unreadable",
                         "folder could not be read; nothing below it was checked")]
     with handle:
+        if profile == "existing-vault":
+            return _existing_vault(handle)
+        if profile != "default":
+            raise ValueError("unknown validation profile")
         return _validate_vault(handle)
 
 
@@ -3107,6 +3205,9 @@ def _main(argv) -> int:
     )
     parser.add_argument("path", help="vault root, examples root, or a single intake/proposal file")
     parser.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    parser.add_argument("--profile", choices=("default", "existing-vault"), default="default",
+                        help="existing-vault checks note structure and Obsidian links only. "
+                        + _PRIVACY_STEP)
     parser.add_argument("--format", choices=("text", "json"), default="text")
     try:
         args = parser.parse_args(argv)
@@ -3122,8 +3223,14 @@ def _main(argv) -> int:
             findings = [symlink_finding(shown_arg(args.path), target.is_dir())]
         elif target.is_dir():
             link = vault_root_symlink(args.path)
-            findings = ([symlink_finding(shown_arg(link), True)] if link
-                        else validate_vault(target))
+            if link:
+                findings = [symlink_finding(shown_arg(link), True)]
+            elif args.profile == "default":
+                findings = validate_vault(target)
+            else:
+                findings = validate_vault(target, profile=args.profile)
+        elif args.profile == "existing-vault":
+            raise UsageError("existing-vault requires a vault directory")
         elif target.is_file():
             findings = validate_single_file(target)
         elif os.path.lexists(target):
@@ -3142,10 +3249,14 @@ def _main(argv) -> int:
     errors = sum(1 for f in findings if f.severity == "error")
     warnings = len(findings) - errors
     if args.format == "json":
-        _emit(json.dumps({"ok": errors == 0, "errors": errors, "warnings": warnings,
-                          "findings": [f.to_dict() for f in findings]}, indent=2, sort_keys=True),
-              sys.stdout)
+        report = {"ok": errors == 0, "errors": errors, "warnings": warnings,
+                  "findings": [f.to_dict() for f in findings]}
+        if args.profile == "existing-vault":
+            report.update(profile=args.profile, privacy=_PRIVACY_STEP)
+        _emit(json.dumps(report, indent=2, sort_keys=True), sys.stdout)
     else:
+        if args.profile == "existing-vault":
+            _emit(_PRIVACY_STEP, sys.stderr)
         for f in findings:
             _emit(f.format(), sys.stdout)
         _emit(f"{errors} error(s), {warnings} warning(s)", sys.stderr)
