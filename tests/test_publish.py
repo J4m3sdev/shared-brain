@@ -393,6 +393,50 @@ class IndexTests(Vault):
 
 
 class DryRunTests(Vault):
+    def test_preview_rolls_back_bad_targets_before_trying_the_same_event(self):
+        path = "projects/launch/new.md"
+        create = {"op": "create_file", "path": path, "content": NOTE}
+        first = self.proposal("acme-first", [
+            APPEND, dict(create, content=NOTE + "\n[[projects/missing]]\n")])
+        second = self.proposal("acme-second", [APPEND, create])
+        before = snapshot(self.vault)
+        with mock.patch.object(bp.Journal, "__init__", side_effect=AssertionError("disk")), \
+                mock.patch.object(bp, "append_ledger", side_effect=AssertionError("append")):
+            code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 1)
+        self.assertEqual(preview[first]["status"], "audit_failed")
+        self.assertIn({"rule": "broken-link", "op": None}, preview[first]["findings"])
+        self.assertEqual(preview[second]["status"], "applied")
+        self.assertEqual(self.results()[1], preview)
+        self.assertEqual(self.read(path), NOTE.encode())
+
+    def test_preview_sees_new_directories_and_links_in_later_proposals(self):
+        create = {"op": "create_file", "path": "projects/launch/new.md", "content": NOTE}
+        first = self.proposal("acme-first", [create])
+        second = self.proposal("acme-second", [
+            dict(APPEND, text="- See [[projects/launch/new]].")], events=(EID2,))
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "render_index", wraps=bp.render_index) as render:
+            code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 0)
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual([preview[p]["status"] for p in (first, second)], ["applied"] * 2)
+        self.assertEqual(self.results()[1], preview)
+
+    def test_preview_detects_a_new_file_blocking_another_target_directory(self):
+        create = {"op": "create_file", "path": "projects/new.md", "content": NOTE}
+        self.proposal("acme-first", [create])
+        self.proposal("acme-second", [dict(create, path="projects/new.md/other.md")],
+                      events=(EID2,))
+        before = snapshot(self.vault)
+        code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 1)
+        self.assertEqual([r["status"] for r in preview.values()], ["audit_failed"] * 2)
+        self.assertEqual(self.results()[1], preview)
+
     def test_dry_run_writes_nothing(self):
         applied = self.proposal("acme-first", [
             {"op": "create_file", "path": "projects/acme-launch.md", "content": NOTE}, APPEND])

@@ -1419,6 +1419,9 @@ class VaultRoot:
         if DIR_FD_WALK:
             self.fd, self.path = open_root_fd(self.path)
         self._examples: bool | None = None
+        # Only the publisher's dry run overlays planned file bytes. Reads, path
+        # checks and directory walks must agree about the same simulated vault.
+        self.preview: dict[str, bytes] | None = None
 
     def close(self) -> None:
         if self.fd is not None:
@@ -1505,6 +1508,9 @@ class _NotRegular(Exception):
 def _read_nofollow(path, root=None) -> tuple[bytes | None, str | None]:
     """(data, None), or (None, problem) with problem one of 'symlink', 'not-regular',
     'too-large' or the OSError class name. Reads at most MAX_FILE_BYTES + 1 bytes."""
+    if isinstance(root, VaultRoot) and root.preview and path in root.preview:
+        data = root.preview[path]
+        return (data, None) if len(data) <= MAX_FILE_BYTES else (None, "too-large")
     try:
         fd = _open_nofollow(path, root)
     except _NotRegular:
@@ -1810,6 +1816,13 @@ def _vault_path_state(root, rel: str) -> str:
     if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
         return "error"
     parts = rel.split("/")
+    if isinstance(root, VaultRoot) and root.preview:
+        if rel in root.preview:
+            return "file"
+        if any("/".join(parts[:i]) in root.preview for i in range(1, len(parts))):
+            return "blocked"
+        if any(path.startswith(rel + "/") for path in root.preview):
+            return "dir"
     if not DIR_FD_WALK:
         return _path_state_by_name(_root_path(root), parts)
     if isinstance(root, VaultRoot):
@@ -1980,12 +1993,11 @@ AUTO_APPLY_OPS = ("create_file", "append_under_heading")
 OP_KINDS = ("create_file", "replace_once", "append_under_heading")
 
 
-def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root,
-                        preview: bytes | None = None) -> list[Finding]:
+def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root) -> list[Finding]:
     """create_file must not overwrite; edits need an existing target whose bytes match
     expected_sha256. Only called when the vault root is a real vault."""
     rel = op["path"].replace("\\", "/")
-    state = "file" if preview is not None else _vault_path_state(vault_root, rel)
+    state = _vault_path_state(vault_root, rel)
     kind = op.get("op")
     if kind == "create_file":
         if state == "file":
@@ -1998,7 +2010,7 @@ def _op_target_findings(path: str, line: int, i: int, op: dict, vault_root,
         return [Finding(path, line, "target-missing", f"operations[{i}]: target does not exist")]
     if state != "file" or not isinstance(op.get("expected_sha256"), str):
         return []  # reported by the path checks or the schema
-    data, problem = (preview, None) if preview is not None else _read_nofollow(rel, vault_root)
+    data, problem = _read_nofollow(rel, vault_root)
     if problem is not None:
         return [Finding(path, line, "file-error",
                         f"operations[{i}]: target could not be read to check expected_sha256")]
@@ -2039,8 +2051,7 @@ def _list_code_starts(lines: list[str], code: list[bool]) -> list[bool]:
 
 def _check_operations(path: str, heading_line: int, content: list[str], schema: dict,
                       config: dict | None, vault_root=None, raw_hits=(),
-                      auto_apply: bool = False, check_targets: bool = False,
-                      preview_targets: dict[str, bytes] | None = None) -> list[Finding]:
+                      auto_apply: bool = False, check_targets: bool = False) -> list[Finding]:
     findings = []
     blocks = _fenced_blocks(content, heading_line + 1)
     for open_line, _, _, closed in blocks:
@@ -2111,8 +2122,7 @@ def _check_operations(path: str, heading_line: int, content: list[str], schema: 
                 path, open_line, rule, f"operations[{i}].path {msg}"
             ))
         if check_targets and not problems:
-            preview = (preview_targets or {}).get(op["path"].replace("\\", "/"))
-            findings += _op_target_findings(path, open_line, i, op, vault_root, preview)
+            findings += _op_target_findings(path, open_line, i, op, vault_root)
     return findings
 
 
@@ -2176,8 +2186,7 @@ def validate_proposal_file(path, text: str, schema: dict, config: dict | None = 
 
 
 def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
-                       vault_root: VaultRoot | None, *,
-                       preview_targets: dict[str, bytes] | None = None) -> list[Finding]:
+                       vault_root: VaultRoot | None) -> list[Finding]:
     findings: list[Finding] = _long_line_findings(path, text)
     if vault_root is not None and config is None:
         config, found = load_config(vault_root)
@@ -2318,7 +2327,6 @@ def _validate_proposal(path: str, text: str, schema: dict, config: dict | None,
         findings += _check_operations(
             path, *sections["Operations"], schema, config, vault_root, raw_hits,
             auto_apply=auto_apply, check_targets=check_targets,
-            preview_targets=preview_targets,
         )
     return findings
 
@@ -2378,7 +2386,7 @@ def _entry_kind(entry: os.DirEntry) -> str:
         return "error"
 
 
-def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+def _disk_entries(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
     """(name, kind) for each entry of the folder at parts below root, listed through a
     descriptor opened from root's with O_NOFOLLOW at every step (by name on Windows).
     Raises OSError."""
@@ -2391,6 +2399,25 @@ def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
             return [(e.name, _entry_kind(e)) for e in it]
     finally:
         os.close(fd)
+
+
+def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+    """List the real entries plus any files and folders created in this preview."""
+    if not root.preview:
+        return _disk_entries(root, parts)
+    prefix = "/".join(parts) + "/" if parts else ""
+    added = {}
+    for path in root.preview:
+        if path.startswith(prefix):
+            name, slash, _ = path[len(prefix):].partition("/")
+            added[name] = "dir" if slash else "file"
+    try:
+        entries = dict(_disk_entries(root, parts))
+    except FileNotFoundError:
+        if not added:
+            raise
+        entries = {}
+    return list((entries | added).items())
 
 
 def _walk_vault(root) -> VaultWalk:

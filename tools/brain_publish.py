@@ -693,12 +693,46 @@ class Journal:
 
 
 def _read_rel(root: bv.VaultRoot, rel: str) -> tuple[bytes | None, int | None, tuple | None]:
+    if root.preview is not None and rel in root.preview:
+        return root.preview[rel], None, None
     dirs = Dirs(root)
     try:
         folder, name = _split(rel)
         return _read_at(dirs.get(folder), name)
     finally:
         dirs.close()
+
+
+class PreviewJournal:
+    """Run the same transaction and audit as Journal, retaining only proposed bytes.
+
+    A shallow copy is enough for rollback because file contents are immutable.
+    Real files still get the publisher's no-follow and hard-link checks.
+    """
+
+    def __init__(self, root: bv.VaultRoot):
+        self.root = root
+        self.previous = root.preview
+        root.preview = self.previous.copy()
+
+    def write(self, rel: str, data: bytes, expect=Journal._ANY) -> None:
+        current = _read_rel(self.root, rel)[0]
+        if expect is not Journal._ANY and current != expect:
+            raise Outcome("stale_hash", [("target-changed", None)])
+        state = bv._vault_path_state(self.root, rel)
+        if state not in ("missing", "file"):
+            raise Outcome("apply_failed", [("target-not-file", None)])
+        self.root.preview[rel] = data
+
+    def rollback(self) -> list:
+        self.root.preview = self.previous
+        return []
+
+    def verify(self) -> None:
+        """No on-disk writes to verify."""
+
+    def close(self) -> None:
+        """No open descriptors."""
 
 
 def write_file(root: bv.VaultRoot, rel: str, data: bytes, expect: bytes | None) -> None:
@@ -708,7 +742,7 @@ def write_file(root: bv.VaultRoot, rel: str, data: bytes, expect: bytes | None) 
     stays at rel, or (when something else is there now) is kept in a
     _meta/rollback-*.orig file. Raises Outcome or OSError, or RollbackFailed when the
     rollback left rel alone."""
-    journal = Journal(root)
+    journal = PreviewJournal(root) if root.preview is not None else Journal(root)
     try:
         journal.write(rel, data, expect=expect)
     except BaseException:
@@ -1376,8 +1410,8 @@ class Publisher:
         self.records = records
         self.ledger_bytes = ledger_bytes
         self.dry_run = dry_run
-        # Only a dry run needs an in-memory view of earlier successful target edits.
-        self.preview_targets: dict[str, bytes] = {}
+        if dry_run:
+            root.preview = {}
         self.approve_path = approve_path
         self.approved_by = approved_by
         self.schema = bv.load_schema("proposal")
@@ -1548,9 +1582,8 @@ class Publisher:
         events = _event_ids(data)
         if events and all(e in self.applied_events for e in events):
             raise Outcome("skipped_duplicate", [("events-applied", None)])
-        plan, holds = self.checks(item, self.config)
-        applied = with_status(item.text, "applied")
-        if applied is None:
+        _, holds = self.checks(item, self.config)
+        if with_status(item.text, "applied") is None:
             raise Outcome("invalid", [("status-line", None)])
         if data.get("status") == "held" and not approved:
             raise Outcome("held", holds or [("awaiting-approval", None)])
@@ -1561,21 +1594,17 @@ class Publisher:
         if holds and not approved:
             raise Outcome("held", holds)
         result.status = "applied"
-        if self.dry_run:
-            result.final_sha = _sha256(applied.encode("utf-8"))
-            self.preview_targets.update((path, after) for path, (_, after) in plan.items())
-        else:
-            # The final proposal digest and the timestamp have fixed encoded widths.
-            self.receipt_size(result.receipt())
-            result.final_sha = self.commit(item, approved)
+        # The final proposal digest and the timestamp have fixed encoded widths.
+        self.receipt_size(result.receipt())
+        result.final_sha = self.commit(item, approved)
 
     def checks(self, item: Loaded, config: dict) -> tuple[dict, list]:
         """Validate the proposal against the vault and config, check its sources and
         plan every write. Returns (plan, hold reasons); raises Outcome."""
         ops = operations_of(item.text)
         own = _own_rules(ops)
-        findings = bv._validate_proposal(item.rel, item.text, self.schema, config, self.root,
-                                         preview_targets=self.preview_targets)
+        findings = bv.validate_proposal_file(item.rel, item.text, self.schema, config,
+                                             self.root)
         if findings or own:
             rules = _op_rules(findings) + own
             stale = not own and all(rule in STALE_RULES for rule, _ in rules)
@@ -1605,8 +1634,6 @@ class Publisher:
                 raise Outcome("invalid", [("append-text", i)])
             if rel in plan:
                 original, current = plan[rel]
-            elif rel in self.preview_targets:
-                original = current = self.preview_targets[rel]
             else:
                 original = _read_rel(self.root, rel)[0]
                 current = original
@@ -1657,7 +1684,7 @@ class Publisher:
                              if t.split("/", 1)[0] in bv.CANONICAL_FOLDERS})
         strict = ({item.rel} | {e["intake_path"] for e in item.data["source_events"]}
                   | set(plan) | {f"_index/{c}.md" for c in categories})
-        journal = Journal(self.root)
+        journal = PreviewJournal(self.root) if self.dry_run else Journal(self.root)
         try:
             for target, (original, new) in plan.items():
                 journal.write(target, new, expect=original)
@@ -1713,9 +1740,8 @@ class Publisher:
                 if marked is None:
                     raise Outcome("invalid", [("status-line", None)])
                 data = marked.encode("utf-8")
-                if not self.dry_run:
-                    self.receipt_size(entry)
-                    write_file(self.root, result.path, data, expect=item.raw)
+                self.receipt_size(entry)
+                write_file(self.root, result.path, data, expect=item.raw)
                 entry["proposal_sha256"] = _sha256(data)
             except (OSError, Outcome):
                 rules.append("status-not-updated")
