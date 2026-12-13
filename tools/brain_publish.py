@@ -895,10 +895,12 @@ def _human_rejection(record: dict) -> bool:
 
 def rejected_events(records: list[dict], trusted: set[int] | None = None) -> set[str]:
     """The source events a human rejected (--reject) in these receipts, in order, that no
-    later applied receipt with approved_by (an --approve, or a --reconcile bind) has
-    applied since: the rejection tombstone. Only a receipt's own events count, so an
-    approval resolves exactly the events it applied. With trusted (ledger indexes of
-    applied records bound to their files), any other applied record resolves nothing."""
+    later applied receipt with approved_by has applied since: the rejection tombstone.
+    Only a receipt's own events count, so an approval resolves exactly the events it
+    applied. With trusted (ledger indexes of applied records bound to their files), any
+    other applied record resolves nothing. Callers check the ledger and the hold memory,
+    and a tombstone either one still has stands; only an explicit --approve clears it
+    in both (a --reconcile bind receipt reaches the ledger only, so it never does)."""
     out: set[str] = set()
     for n, record in enumerate(records):
         events = {e["event_id"] for e in record["events"]}
