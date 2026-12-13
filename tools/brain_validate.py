@@ -929,9 +929,11 @@ _HTML_BLOCK_RE = re.compile(r"<[A-Za-z/!?]")
 # CommonMark autolinks (<scheme:...> and <local@domain>) are not HTML; they are masked
 # before the HTML check. Neither form can hold a space, '<' or '>'. An email autolink
 # must start with a letter or digit, so '<!--@x>', '<?x@y>' or '</x@y>', which a
-# renderer reads as an HTML block at the start of a line, is never masked. Every email
-# autolink is also a privacy-email-address hit (see EMAIL_AUTOLINK).
-_AUTOLINK_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|" + EMAIL_AUTOLINK)
+# renderer reads as an HTML block at the start of a line, is never masked. A URI
+# autolink holds no ASCII control character (U+0000-U+001F, U+007F DEL), as in
+# CommonMark. Every email autolink is also a privacy-email-address hit (EMAIL_AUTOLINK).
+_AUTOLINK_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>|"
+                          + EMAIL_AUTOLINK)
 # Leading indentation plus any blockquote ('>') or list ('-', '*', '+', '1.', '1)')
 # markers. A fence shape after such a prefix, or after 4+ spaces, is not a fence this
 # validator recognizes, while a renderer may show it as code inside the container.
@@ -2676,11 +2678,15 @@ def _mask_inline_code(line: str) -> str:
 _CELL_PIPE_RE = re.compile(r"(?<!\\)\|")
 
 
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
 def _link_tail_end(line: str, i: int) -> int | None:
     """The index after the ')' that closes the link destination and optional title
     starting at line[i] (right after '](') as CommonMark reads them: a '<...>'
-    destination, or one with backslash escapes and balanced parentheses, then
-    whitespace and a "...", '...' or (...) title. None when there is no such ')', and
+    destination, or one with backslash escapes, balanced parentheses (at most 32 deep)
+    and no space or ASCII control character (DEL included), then whitespace and a
+    "...", '...' or (...) title. None when there is no such ')', and
     when anything is not plain CommonMark: a title right after the destination with no
     whitespace before it, or an unescaped '(' in a (...) title."""
     n = len(line)
@@ -2696,12 +2702,14 @@ def _link_tail_end(line: str, i: int) -> int | None:
         j += 1
     else:
         depth = 0
-        while j < n and not (line[j] in " \t" or ord(line[j]) < 32):
-            if line[j] == "\\":
-                j += 2
+        while j < n and not (line[j] in " \t\x7f" or ord(line[j]) < 32):  # ASCII controls
+            if line[j] == "\\" and line[j + 1:j + 2] in _ASCII_PUNCT:
+                j += 2  # only ASCII punctuation is escaped; '\ ' still ends the destination
                 continue
             if line[j] == "(":
                 depth += 1
+                if depth > 32:
+                    return None  # cmark and markdown-it read no link past 32 levels
             elif line[j] == ")":
                 if not depth:
                     break
@@ -3176,14 +3184,15 @@ def symlink_finding(shown: str, is_root: bool) -> Finding:
 def vault_root_symlink(given: str) -> str | None:
     """The shown path of a symlink at or below a folder argument, checked on the path
     as given and lexically normalized, from the logical working folder ($PWD).
-    Folders above the vault root (such as /tmp on macOS) are not looked at."""
+    Folders above the vault root (such as /tmp on macOS) are not looked at. The path is
+    relative to the folder ("." for the folder itself), never one above it."""
     cwd = _logical_cwd()
     original = given if os.path.isabs(given) else os.path.join(cwd, given)
     root = os.path.normpath(original)
     link = _symlink_below(root, [original, root])
     if link is None:
         return None
-    return link if os.path.isabs(given) else os.path.relpath(link, cwd)
+    return os.path.relpath(link, root).replace(os.sep, "/")
 
 
 def validate_single_file(path) -> list[Finding]:
@@ -3214,11 +3223,9 @@ def validate_single_file(path) -> list[Finding]:
     # proposals/x.md outside one): the folders above, a home folder say, never show.
     shown = os.path.relpath(norm, root or os.path.dirname(folder)).replace(os.sep, "/")
     link = _symlink_below(root or folder, [original, norm])
-    if link:
-        if link == (root or folder):
-            return [symlink_finding(shown_arg(link), link == root)]
+    if link:  # named like shown: "." for the vault folder itself
         rel_link = os.path.relpath(link, root or os.path.dirname(folder))
-        return [symlink_finding(rel_link.replace(os.sep, "/"), False)]
+        return [symlink_finding(rel_link.replace(os.sep, "/"), link == root)]
     if root is None:
         text, problems = _read_text_nofollow(norm, shown)
         if text is None:
@@ -3233,6 +3240,20 @@ def validate_single_file(path) -> list[Finding]:
                         "the vault folder could not be opened safely; not read")]
     with handle:
         return _single_file_in_root(shown, handle, is_intake)
+
+
+def _symlink_argument(given: str) -> list[Finding]:
+    """The one finding for a path argument that is itself a symlink, named like every
+    other finding: an intake note or proposal by its vault-relative path
+    (validate_single_file finds the link and reads nothing), a link to a folder as the
+    vault folder ("."), anything else by its own name; never by the folders above."""
+    try:
+        return validate_single_file(given)
+    except UsageError:
+        pass
+    if os.path.isdir(given):
+        return [symlink_finding(".", True)]
+    return [symlink_finding(os.path.basename(os.path.normpath(given)), False)]
 
 
 def _single_file_in_root(rel: str, root: VaultRoot, is_intake: bool) -> list[Finding]:
@@ -3289,11 +3310,11 @@ def _main(argv) -> int:
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [symlink_finding(shown_arg(args.path), target.is_dir())]
+            findings = _symlink_argument(args.path)
         elif target.is_dir():
             link = vault_root_symlink(args.path)
             if link:
-                findings = [symlink_finding(shown_arg(link), True)]
+                findings = [symlink_finding(link, True)]
             elif args.profile == "default":
                 findings = validate_vault(target)
             else:
