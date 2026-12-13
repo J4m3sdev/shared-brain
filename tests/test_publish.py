@@ -591,6 +591,39 @@ class LedgerTests(Vault):
                     self.assertEqual(snapshot(self.vault), before)
             self.assertEqual(self.publish("--proposal", held)[0], 0)  # no new receipt
 
+    def test_approval_receipt_size_check_counts_held_sha256(self):
+        # The receipt of an approved held proposal carries held_sha256 (and approved_by).
+        # The pre-apply check must count both, or a ledger near its limit lets the note
+        # change and then refuses the receipt (Codex audit P1 on 9577ac2).
+        held = self.proposal("acme-held", [REPLACE], mode="review_hold")
+        self.assertEqual(self.publish("--proposal", held)[0], 0)
+        approve = ("--proposal", held, "--approve", "acme-held", "--approved-by", "alex")
+        # Measure the real approval receipt in an independent copy.
+        copy = os.path.join(self.base, "copy")
+        shutil.copytree(self.vault, copy)
+        with mock.patch.object(self, "vault", copy):
+            start = len(self.read(bp.LEDGER))
+            self.assertEqual(self.publish(*approve)[0], 0)
+            receipt = self.ledger()[-1]
+            self.assertIn("held_sha256", receipt)
+            limit = len(self.read(bp.LEDGER))
+        self.assertEqual(len(self.read(bp.LEDGER)), start)
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "MAX_LEDGER_BYTES", limit - 1):
+            for args in (("--dry-run",) + approve, approve):
+                with self.subTest(args=args):
+                    code, results, data = self.results(*args)
+                    self.assertEqual((code, results), (2, {}))
+                    self.assertEqual([f["rule"] for f in data["findings"]], ["ledger-full"])
+                    self.assertEqual(snapshot(self.vault), before)  # no note changed
+        with mock.patch.object(bp, "MAX_LEDGER_BYTES", limit):  # fits exactly
+            code, results, _ = self.results(*approve)
+        self.assertEqual((code, results[held]["status"]), (0, "applied"))
+        self.assertEqual(len(self.read(bp.LEDGER)), limit)
+        self.assertEqual(self.ledger()[-1]["held_sha256"], receipt["held_sha256"])
+        self.assertEqual(self.ledger()[-1]["approved_by"], "alex")
+        self.assert_valid()
+
     def test_one_receipt_fits_exactly_then_next_proposal_waits(self):
         first = self.proposal("acme-one", [APPEND])
         second = self.proposal("acme-two", [REPLACE], mode="review_hold", events=(EID2,))

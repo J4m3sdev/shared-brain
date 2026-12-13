@@ -2089,7 +2089,11 @@ class Publisher:
         if holds if not approved else _unapprovable(holds):
             raise Outcome("held", holds)
         result.status = "applied"
-        # The final proposal digest and the timestamp have fixed encoded widths.
+        # Every field record() adds is set before the size check (held_sha256 when this
+        # approves a held version); the final proposal digest and the timestamp have
+        # fixed encoded widths. So a receipt that would not fit stops the proposal
+        # before any write.
+        result.held_sha = self.resolved_hold(result)
         self.receipt_size(result.receipt())
         result.final_sha = self.commit(item, approved)
 
@@ -2214,6 +2218,15 @@ class Publisher:
             raise LedgerFull
         return size
 
+    def resolved_hold(self, result: Result) -> str | None:
+        """The sha256 of the held version this outcome resolves (recorded as
+        held_sha256): the loaded bytes when the outcome is not held and those unchanged
+        bytes were held before, else None."""
+        if (result.status != "held" and result.sha is not None
+                and result.sha in self.held_shas(result.path)):
+            return result.sha
+        return None
+
     def record(self, result: Result, item: Loaded) -> None:
         """Mark the proposal (held, or rejected after a failure) and append the receipt.
         A result identical to the last one recorded for the same unchanged file (same
@@ -2223,9 +2236,7 @@ class Publisher:
             if result.proposal_id is not None:
                 self.applied_ids.add(result.proposal_id)
             self.applied_events.update(_event_ids(item.data or {}))
-        if (result.status != "held" and result.sha is not None
-                and result.sha in self.held_shas(result.path)):
-            result.held_sha = result.sha  # the outcome of the unchanged held version
+        result.held_sha = self.resolved_hold(result)
         entry = result.receipt()
         rules = entry["rules"]
         key = _file_key(result.path)
