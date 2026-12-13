@@ -123,11 +123,11 @@ if [ -n "$changes" ]; then
 fi
 git fetch --quiet
 # Check Git's own exit status. A failed read must never look like empty history.
-base=$(git rev-parse '@{upstream}')
+base=$(git rev-parse '@{upstream}') || refuse "cannot read the upstream branch"
 merges=$(git rev-list --merges "$base..HEAD") || refuse "cannot check for local merges"
 [ -z "$merges" ] || refuse "a local merge commit is not on the remote"
 git rebase --quiet "$base"
-tip=$(git rev-parse HEAD)
+tip=$(git rev-parse HEAD) || refuse "cannot read the local branch"
 history=$(git log --raw --no-renames --no-abbrev --format= "$base..$tip") ||
   refuse "cannot check local history"
 only_new_notes "$history" || refuse "a local commit changes something other than new intake notes"
@@ -152,7 +152,7 @@ git push --quiet --no-follow-tags -- "$remote" "$tip:$ref"
 
 The final check catches conflicts across machines that Git can merge cleanly. For example, two agents might retry one event with different file names. A `duplicate-event-id` stops the push and leaves the rebased commit local. Review both notes before retrying. Keep one submission for a genuine retry. If the events are distinct, recreate the unpublished one with a fresh ID. Run the script again so it checks the combined vault before pushing.
 
-Both scripts push only the checked commit to its configured upstream branch and leave local tags alone. Run one job per clone and keep the checkout idle during sync. If a hook changes the scanned tree, the commit stays local for review. If a history check fails, fix the Git error and rerun the checks.
+Both scripts push only the checked commit to its configured upstream branch and leave local tags alone. Run one job per clone and keep the checkout idle during sync. Both lint exactly the staged files with `--fail-on-skip` before they commit, so a staged file that a privacy hook (or the lint) would skip, such as a binary or a file over 1 MiB, stops the script before anything is committed; the file stays staged for you to review. If a hook changes the scanned tree, the commit stays local for review and is not pushed. If a history check fails (a Git command that reads the upstream branch, the local commits or their history exits with an error), the script stops with a `brain-sync:` message and pushes nothing: fix the Git error and rerun the checks.
 
 The agent compares each outgoing note with its committed bytes before pushing. Keep intake files byte-for-byte identical across clones. If the check fails, review Git content filters and line-ending settings. A conversion can change the bytes covered by a privacy scan or a proposal's source hash.
 
@@ -195,15 +195,14 @@ The publisher machine pulls, runs the curator and the publisher, checks, and pus
 set -eu
 BRAIN="$HOME/shared-brain"                # your reviewed checkout of the tools
 VAULT="$HOME/my-brain"
+stop() { echo "brain-sync: $1; nothing pushed" >&2; exit 1; }
 cd "$VAULT"
 git pull --rebase --quiet
-# The staged scan cannot check the contents of earlier commits.
-base=$(git rev-parse '@{upstream}')
-head=$(git rev-parse HEAD)
-if [ "$head" != "$base" ]; then
-  echo "brain-sync: review unpushed commits before running the publisher" >&2
-  exit 1
-fi
+# The staged scan cannot check the contents of earlier commits. Check Git's own exit
+# status: a failed read must never look like matching history.
+base=$(git rev-parse '@{upstream}') || stop "cannot read the upstream branch"
+head=$(git rev-parse HEAD) || stop "cannot read the local branch"
+[ "$head" = "$base" ] || stop "review unpushed commits before running the publisher"
 # ... run the curator here ...
 python3 "$BRAIN/tools/brain_publish.py" --vault "$VAULT"   # exit 1 or 2: stop, push nothing
 git add -A
@@ -213,13 +212,11 @@ python3 "$BRAIN/tools/brain_validate.py" "$VAULT" --strict
 original=$(git rev-parse "$base^{tree}")
 [ "$staged" != "$original" ] || exit 0
 git commit --quiet -m "publish: notes, proposals and receipts"
-tip=$(git rev-parse HEAD)
-committed=$(git rev-parse "$tip^{tree}")
-parents=$(git rev-list --parents -n 1 "$tip")
-if [ "$committed" != "$staged" ] || [ "$parents" != "$tip $base" ]; then
-  echo "brain-sync: commit differs from the scanned tree or expected history" >&2
-  exit 1
-fi
+tip=$(git rev-parse HEAD) || stop "cannot read the new commit"
+committed=$(git rev-parse "$tip^{tree}") || stop "cannot read the new commit"
+parents=$(git rev-list --parents -n 1 "$tip") || stop "cannot check the commit's history"
+[ "$committed" = "$staged" ] && [ "$parents" = "$tip $base" ] ||
+  stop "commit differs from the scanned tree or expected history"
 branch=$(git symbolic-ref --short HEAD)
 remote=$(git config --get "branch.$branch.remote")
 ref=$(git config --get "branch.$branch.merge")

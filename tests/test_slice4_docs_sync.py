@@ -474,7 +474,7 @@ class GitSyncTests(unittest.TestCase):
         wrapper.write_text('#!/bin/sh\n[ "$1" != "$FAIL_COMMAND" ] || exit 2\n'
                            'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
         wrapper.chmod(0o700)
-        for command in ("rev-list", "log"):
+        for command in ("rev-parse", "rev-list", "log"):
             with self.subTest(command=command), mock.patch.dict(
                 os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"],
                 REAL_GIT=GIT, FAIL_COMMAND=command
@@ -482,6 +482,63 @@ class GitSyncTests(unittest.TestCase):
                 done = self.run_doc(AGENT, self.b, check=False)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("brain-sync: refusing:", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_history_read_errors_stop_the_publisher(self):
+        # Issue #5 item 8: a failed history read stops the publisher script with a
+        # brain-sync message before the push, never as matching history.
+        start = self.remote_log()
+        self.intake(self.a, EID_A, "coder")  # something to publish and commit
+        wrapper = self.base / "git"
+        wrapper.write_text('#!/bin/sh\n[ "$1" != "$FAIL_COMMAND" ] || exit 2\n'
+                           'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o700)
+        for command, why in (("rev-parse", "cannot read the upstream branch"),
+                             ("rev-list", "cannot check the commit's history")):
+            with self.subTest(command=command), mock.patch.dict(
+                os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"],
+                REAL_GIT=GIT, FAIL_COMMAND=command
+            ):
+                done = self.run_doc(PUBLISHER, self.a, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn(f"brain-sync: {why}; nothing pushed", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_scripts_never_commit_a_staged_file_the_privacy_hook_skips(self):
+        # Issue #5 item 7: a privacy hook lints staged files but skips a binary one; the
+        # scripts lint the staged files with --fail-on-skip before committing, so such a
+        # file stops them with nothing committed (it stays staged) and nothing pushed.
+        hook = self.base / "no-hooks" / "pre-commit"
+        hook.write_text('#!/bin/sh\nexec python3 "$LINT" --root "$(git rev-parse'
+                        ' --show-toplevel)" --staged\n', encoding="utf-8")
+        hook.chmod(0o700)
+        os.environ["LINT"] = str(ROOT / "tools" / "brain_lint_privacy.py")
+        start = self.remote_log()
+        cases = ((AGENT, self.b, "intake/2026-01-15-" + EID_B + "-coder.md"),
+                 (PUBLISHER, self.a, "diagram.bin"))
+        for marker, clone, name in cases:
+            with self.subTest(marker=marker):
+                if marker == AGENT:
+                    note = self.intake(clone, EID_B, "coder")
+                    with open(clone / note, "a", encoding="utf-8") as f:
+                        f.write("- Binary\x00tail. (reported_claim, chat)\n")
+                else:
+                    self.intake(clone, EID_A, "coder")
+                    (clone / name).write_bytes(b"Acme\x00diagram")
+                head = self.git(clone, "rev-parse", "HEAD").stdout
+                self.git(clone, "add", "--", name)
+                hooked = subprocess.run(["sh", str(hook)], cwd=clone, capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(hooked.returncode, 0, hooked.stderr)  # the hook skips it
+                self.assertIn("skipped 1", hooked.stderr)
+                if marker == PUBLISHER:  # its own `git pull` needs a clean index first
+                    self.git(clone, "restore", "--staged", "--", name)
+                done = self.run_doc(marker, clone, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("skipped 1", done.stderr)
+                self.assertEqual(self.git(clone, "rev-parse", "HEAD").stdout, head)
+                staged = self.git(clone, "diff", "--cached", "--name-only").stdout.split()
+                self.assertIn(name, staged)
                 self.assertEqual(self.remote_log(), start)
 
     def test_commit_hook_cannot_add_unscanned_files_to_a_push(self):
