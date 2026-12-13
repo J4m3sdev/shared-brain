@@ -1742,7 +1742,9 @@ class Publisher:
     def note_applied_files(self, loaded: list[Loaded]) -> None:
         """Bind the ledger's applied records to the proposal files. A record counts for
         duplicate detection only when its file (proposal_path, or proposal_ref for a
-        path recorded as null) holds a status: applied file whose bytes hash to its
+        path recorded as null; for a legacy record with neither, the one file with a
+        path that cannot be recorded whose bytes hash to its proposal_sha256) holds a
+        status: applied file whose bytes hash to its
         proposal_sha256, whose own proposal_id, events and operation count are the
         record's, and which is itself a valid proposal (the validator finds nothing,
         and none of the publisher's own static rules apply); a record that names such a
@@ -1766,14 +1768,20 @@ class Publisher:
             return rules_of[item.rel]
 
         files = {_file_key(item.rel): item for item in loaded if item.raw is not None}
+        # A legacy record (from before proposal_ref) names no file: its path was private,
+        # so it was recorded as null. It binds by its bytes to a file whose path is not
+        # recordable either (the same checks below then apply).
+        unnamed = {_sha256(item.raw): item for item in reversed(loaded)
+                   if item.raw is not None and _recordable_path(item.rel) is None}
         self.reconciled = {(r["proposal_id"], r["proposal_sha256"]) for r in self.records
                            if RECONCILE_BOUND in r["rules"]
                            or RECONCILE_SUPERSEDED in r["rules"]}
         for n, record in enumerate(self.records):
             if record["status"] != "applied":
                 continue
-            item = files.get(_record_key(record))
             sha = record["proposal_sha256"]
+            key = _record_key(record)
+            item = files.get(key) if key is not None else unnamed.get(sha)
             reconciled = RECONCILE_BOUND in record["rules"]
             if item is not None and _sha256(item.raw) == sha:
                 ops = operations_of(item.text) if item.text is not None else None
