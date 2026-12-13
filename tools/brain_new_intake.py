@@ -712,7 +712,8 @@ def run(args) -> tuple[str, str | None, list[bv.Finding], str | None]:
         title = args.title if args.title is not None else args.scope.strip()
         if body is None:
             body = SKELETON.format(title=title)
-        elif args.title is not None:
+        elif args.title is not None and bv.has_intake_text(body):
+            # A generated heading must not turn an empty submission into a valid note.
             body = f"# {title}\n\n{body}"
         rel, text, data = check_note(fields, body)
         if args.dry_run:

@@ -25,9 +25,9 @@ RULE_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 TEST_COMMAND = "python3 -m unittest discover -s tests"
 BARE_SENTENCE = "Bare `python3 -m unittest` discovers no tests in this layout."
 USES_PINS = [
-    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
-    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
-    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+    "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
+    "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
 ]
 LINT_STEP = "      - run: python3 tools/brain_lint_privacy.py"
 PUBLISH_STEP = "      - run: python3 tools/brain_publish.py --vault vault-template --dry-run"
@@ -83,7 +83,7 @@ def doc_files():
 class CiTests(unittest.TestCase):
     def test_checkout_pin_and_credentials(self):
         lines = CI.splitlines()
-        pin = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
+        pin = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
         i = lines.index(pin)
         self.assertEqual(lines[i + 1:i + 3], ["        with:",
                                               "          persist-credentials: false"])

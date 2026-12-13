@@ -929,9 +929,11 @@ _HTML_BLOCK_RE = re.compile(r"<[A-Za-z/!?]")
 # CommonMark autolinks (<scheme:...> and <local@domain>) are not HTML; they are masked
 # before the HTML check. Neither form can hold a space, '<' or '>'. An email autolink
 # must start with a letter or digit, so '<!--@x>', '<?x@y>' or '</x@y>', which a
-# renderer reads as an HTML block at the start of a line, is never masked. Every email
-# autolink is also a privacy-email-address hit (see EMAIL_AUTOLINK).
-_AUTOLINK_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|" + EMAIL_AUTOLINK)
+# renderer reads as an HTML block at the start of a line, is never masked. A URI
+# autolink holds no ASCII control character (U+0000-U+001F, U+007F DEL), as in
+# CommonMark. Every email autolink is also a privacy-email-address hit (EMAIL_AUTOLINK).
+_AUTOLINK_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>|"
+                          + EMAIL_AUTOLINK)
 # Leading indentation plus any blockquote ('>') or list ('-', '*', '+', '1.', '1)')
 # markers. A fence shape after such a prefix, or after 4+ spaces, is not a fence this
 # validator recognizes, while a renderer may show it as code inside the container.
@@ -1419,6 +1421,12 @@ class VaultRoot:
         if DIR_FD_WALK:
             self.fd, self.path = open_root_fd(self.path)
         self._examples: bool | None = None
+        # Only the publisher's dry run overlays planned file bytes. Reads, path
+        # checks and directory walks must agree about the same simulated vault.
+        self.preview: dict[str, bytes] | None = None
+        # Only the publisher's audit cache sets this: every read, path check and
+        # listing below the root is then recorded as (kind, key, result); see _record.
+        self.reads: list | None = None
 
     def close(self) -> None:
         if self.fd is not None:
@@ -1502,9 +1510,26 @@ class _NotRegular(Exception):
     pass
 
 
+def _record(root, kind: str, key, value):
+    """value, after noting (kind, key, value) in root.reads when it is set: the
+    publisher's audit cache learns everything a check looked at below the root, so it
+    can tell when a cached result still holds. Reads, path checks and listings below
+    a VaultRoot all pass through here."""
+    if isinstance(root, VaultRoot) and root.reads is not None:
+        root.reads.append((kind, key, value))
+    return value
+
+
 def _read_nofollow(path, root=None) -> tuple[bytes | None, str | None]:
     """(data, None), or (None, problem) with problem one of 'symlink', 'not-regular',
     'too-large' or the OSError class name. Reads at most MAX_FILE_BYTES + 1 bytes."""
+    return _record(root, "read", path, _read_nofollow_at(path, root))
+
+
+def _read_nofollow_at(path, root=None) -> tuple[bytes | None, str | None]:
+    if isinstance(root, VaultRoot) and root.preview and path in root.preview:
+        data = root.preview[path]
+        return (data, None) if len(data) <= MAX_FILE_BYTES else (None, "too-large")
     try:
         fd = _open_nofollow(path, root)
     except _NotRegular:
@@ -1578,6 +1603,11 @@ def _parse_or_report(path: str, text: str, findings: list[Finding]) -> tuple[dic
 # Intake notes
 # --------------------------------------------------------------------------
 
+def has_intake_text(body: str) -> bool:
+    """Whitespace, byte order marks and invisible format controls alone are blank."""
+    return any(c.isprintable() and not c.isspace() for c in body)
+
+
 def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
     path = str(path)
     findings: list[Finding] = _long_line_findings(path, text)
@@ -1641,7 +1671,7 @@ def validate_intake_file(path, text: str, schema: dict) -> list[Finding]:
                     "filename-mismatch",
                     f"{key} does not match the {key} part of the filename",
                 ))
-    if not body.strip():
+    if not has_intake_text(body):
         findings.append(Finding(
             path, min(body_line, len(lines)), "empty-body", "intake note body is empty"
         ))
@@ -1802,9 +1832,20 @@ def _vault_path_state(root, rel: str) -> str:
     means the operating system refused a lookup (permissions, a name that is too long
     or cannot be encoded, a root that cannot be opened). Only a missing component
     (ENOENT) is 'missing'. Never raises."""
+    return _record(root, "state", rel, _path_state(root, rel))
+
+
+def _path_state(root, rel: str) -> str:
     if _path_length_problem(rel) or any(_bad_path_char(c) for c in rel):
         return "error"
     parts = rel.split("/")
+    if isinstance(root, VaultRoot) and root.preview:
+        if rel in root.preview:
+            return "file"
+        if any("/".join(parts[:i]) in root.preview for i in range(1, len(parts))):
+            return "blocked"
+        if any(path.startswith(rel + "/") for path in root.preview):
+            return "dir"
     if not DIR_FD_WALK:
         return _path_state_by_name(_root_path(root), parts)
     if isinstance(root, VaultRoot):
@@ -2368,7 +2409,7 @@ def _entry_kind(entry: os.DirEntry) -> str:
         return "error"
 
 
-def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+def _disk_entries(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
     """(name, kind) for each entry of the folder at parts below root, listed through a
     descriptor opened from root's with O_NOFOLLOW at every step (by name on Windows).
     Raises OSError."""
@@ -2381,6 +2422,34 @@ def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
             return [(e.name, _entry_kind(e)) for e in it]
     finally:
         os.close(fd)
+
+
+def _list_dir(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+    """List the real entries plus any files and folders created in this preview."""
+    try:
+        entries = _list_dir_at(root, parts)
+    except (OSError, ValueError) as e:
+        _record(root, "list", tuple(parts), (type(e).__name__, getattr(e, "errno", None)))
+        raise
+    return _record(root, "list", tuple(parts), entries)
+
+
+def _list_dir_at(root: VaultRoot, parts: tuple[str, ...]) -> list[tuple[str, str]]:
+    if not root.preview:
+        return _disk_entries(root, parts)
+    prefix = "/".join(parts) + "/" if parts else ""
+    added = {}
+    for path in root.preview:
+        if path.startswith(prefix):
+            name, slash, _ = path[len(prefix):].partition("/")
+            added[name] = "dir" if slash else "file"
+    try:
+        entries = dict(_disk_entries(root, parts))
+    except FileNotFoundError:
+        if not added:
+            raise
+        entries = {}
+    return list((entries | added).items())
 
 
 def _walk_vault(root) -> VaultWalk:
@@ -2609,11 +2678,15 @@ def _mask_inline_code(line: str) -> str:
 _CELL_PIPE_RE = re.compile(r"(?<!\\)\|")
 
 
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
 def _link_tail_end(line: str, i: int) -> int | None:
     """The index after the ')' that closes the link destination and optional title
     starting at line[i] (right after '](') as CommonMark reads them: a '<...>'
-    destination, or one with backslash escapes and balanced parentheses, then
-    whitespace and a "...", '...' or (...) title. None when there is no such ')', and
+    destination, or one with backslash escapes, balanced parentheses (at most 32 deep)
+    and no space or ASCII control character (DEL included), then whitespace and a
+    "...", '...' or (...) title. None when there is no such ')', and
     when anything is not plain CommonMark: a title right after the destination with no
     whitespace before it, or an unescaped '(' in a (...) title."""
     n = len(line)
@@ -2629,12 +2702,14 @@ def _link_tail_end(line: str, i: int) -> int | None:
         j += 1
     else:
         depth = 0
-        while j < n and not (line[j] in " \t" or ord(line[j]) < 32):
-            if line[j] == "\\":
-                j += 2
+        while j < n and not (line[j] in " \t\x7f" or ord(line[j]) < 32):  # ASCII controls
+            if line[j] == "\\" and line[j + 1:j + 2] in _ASCII_PUNCT:
+                j += 2  # only ASCII punctuation is escaped; '\ ' still ends the destination
                 continue
             if line[j] == "(":
                 depth += 1
+                if depth > 32:
+                    return None  # cmark and markdown-it read no link past 32 levels
             elif line[j] == ")":
                 if not depth:
                     break
@@ -3010,7 +3085,10 @@ def validate_vault(root, *, profile: str = "default") -> list[Finding]:
         return _validate_vault(handle)
 
 
-def _validate_vault(root: VaultRoot) -> list[Finding]:
+def _validate_vault(root: VaultRoot, check_file=None) -> list[Finding]:
+    """Every finding of the vault. check_file, when given, is called in place of
+    _check_vault_file with the same arguments (the publisher's audit cache)."""
+    check_file = check_file or _check_vault_file
     config, findings = load_config(root)
     config, missing = _missing_config(root, config)
     findings += missing
@@ -3032,8 +3110,7 @@ def _validate_vault(root: VaultRoot) -> list[Finding]:
     file_set, examples = set(walk.files), root.examples
     for rel in walk.files:
         try:
-            findings += _check_vault_file(root, rel, file_set, config, schemas, examples,
-                                          events)
+            findings += check_file(root, rel, file_set, config, schemas, examples, events)
         except Exception as e:  # noqa: BLE001 - one bad file must not abort the run
             findings.append(Finding(rel, 1, "file-error",
                                     f"unexpected {type(e).__name__} while checking this file"))
@@ -3107,14 +3184,15 @@ def symlink_finding(shown: str, is_root: bool) -> Finding:
 def vault_root_symlink(given: str) -> str | None:
     """The shown path of a symlink at or below a folder argument, checked on the path
     as given and lexically normalized, from the logical working folder ($PWD).
-    Folders above the vault root (such as /tmp on macOS) are not looked at."""
+    Folders above the vault root (such as /tmp on macOS) are not looked at. The path is
+    relative to the folder ("." for the folder itself), never one above it."""
     cwd = _logical_cwd()
     original = given if os.path.isabs(given) else os.path.join(cwd, given)
     root = os.path.normpath(original)
     link = _symlink_below(root, [original, root])
     if link is None:
         return None
-    return link if os.path.isabs(given) else os.path.relpath(link, cwd)
+    return os.path.relpath(link, root).replace(os.sep, "/")
 
 
 def validate_single_file(path) -> list[Finding]:
@@ -3145,11 +3223,9 @@ def validate_single_file(path) -> list[Finding]:
     # proposals/x.md outside one): the folders above, a home folder say, never show.
     shown = os.path.relpath(norm, root or os.path.dirname(folder)).replace(os.sep, "/")
     link = _symlink_below(root or folder, [original, norm])
-    if link:
-        if link == (root or folder):
-            return [symlink_finding(shown_arg(link), link == root)]
+    if link:  # named like shown: "." for the vault folder itself
         rel_link = os.path.relpath(link, root or os.path.dirname(folder))
-        return [symlink_finding(rel_link.replace(os.sep, "/"), False)]
+        return [symlink_finding(rel_link.replace(os.sep, "/"), link == root)]
     if root is None:
         text, problems = _read_text_nofollow(norm, shown)
         if text is None:
@@ -3164,6 +3240,20 @@ def validate_single_file(path) -> list[Finding]:
                         "the vault folder could not be opened safely; not read")]
     with handle:
         return _single_file_in_root(shown, handle, is_intake)
+
+
+def _symlink_argument(given: str) -> list[Finding]:
+    """The one finding for a path argument that is itself a symlink, named like every
+    other finding: an intake note or proposal by its vault-relative path
+    (validate_single_file finds the link and reads nothing), a link to a folder as the
+    vault folder ("."), anything else by its own name; never by the folders above."""
+    try:
+        return validate_single_file(given)
+    except UsageError:
+        pass
+    if os.path.isdir(given):
+        return [symlink_finding(".", True)]
+    return [symlink_finding(os.path.basename(os.path.normpath(given)), False)]
 
 
 def _single_file_in_root(rel: str, root: VaultRoot, is_intake: bool) -> list[Finding]:
@@ -3220,11 +3310,11 @@ def _main(argv) -> int:
     target = Path(args.path)
     try:
         if target.is_symlink():  # before is_dir()/is_file(), which would follow it
-            findings = [symlink_finding(shown_arg(args.path), target.is_dir())]
+            findings = _symlink_argument(args.path)
         elif target.is_dir():
             link = vault_root_symlink(args.path)
             if link:
-                findings = [symlink_finding(shown_arg(link), True)]
+                findings = [symlink_finding(link, True)]
             elif args.profile == "default":
                 findings = validate_vault(target)
             else:

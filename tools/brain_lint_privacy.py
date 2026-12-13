@@ -8,7 +8,8 @@ pre-commit hook. Explicit paths scan just those files or folders. Without git (o
 a work tree) it walks the folder, skipping .git, caches and pr1-* folders.
 
 Binary files (any NUL byte), files over 1 MiB, symlinks and anything that is not a
-regular file are skipped, never followed. A local deny-list (default
+regular file are skipped, never followed. --fail-on-skip reports skips as findings.
+A local deny-list (default
 .brain-privacy-deny.local at the repo root, one term per line) adds literal terms that
 must never be committed; it must be git-ignored, and a tracked deny-list refuses the run.
 .brain-privacy-allow (tracked) allows an exact number of hits of one rule in one file,
@@ -176,6 +177,7 @@ def staged_blobs(root: str, report: Report):
         fields = meta.split()
         if path not in wanted or len(fields) != 3 or fields[2] != "0":
             continue
+        wanted.remove(path)
         mode, sha = fields[0], fields[1]
         if mode == "120000":
             yield path, None, "symlink"
@@ -183,6 +185,8 @@ def staged_blobs(root: str, report: Report):
             yield path, None, "not-regular"
         else:
             entries.append((path, sha))
+    if wanted:  # The index changed or its listing was incomplete.
+        raise Usage("git-failed")
     if not entries:
         return
     checked = _git(root, ["cat-file", "--batch-check"],
@@ -195,26 +199,30 @@ def staged_blobs(root: str, report: Report):
     small = []
     for (path, sha), line in zip(entries, lines, strict=True):
         parts = line.split()
-        if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
+        if len(parts) != 3 or parts[:2] != [sha, "blob"] or not parts[2].isdigit():
             raise Usage("git-failed")
-        if int(parts[2]) > MAX_BYTES:
+        size = int(parts[2])
+        if size > MAX_BYTES:
             yield path, None, "too-large"
         else:
-            small.append((path, sha))
+            small.append((path, sha, size))
     if not small:
         return
-    out = _git(root, ["cat-file", "--batch"], "".join(sha + "\n" for _, sha in small).encode())
+    batch = "".join(sha + "\n" for _, sha, _ in small).encode("ascii")
+    out = _git(root, ["cat-file", "--batch"], batch)
     if out is None:
         raise Usage("git-failed")
     pos = 0
-    for path, _ in small:
+    for path, sha, size in small:
+        expected = f"{sha} blob {size}".encode("ascii")
         end = out.find(b"\n", pos)
-        header = out[pos:end].split()
-        if end < 0 or len(header) != 3 or not header[2].isdigit():
+        stop = end + 1 + size
+        if end < 0 or out[pos:end] != expected or out[stop:stop + 1] != b"\n":
             raise Usage("git-failed")
-        size = int(header[2])
-        yield path, out[end + 1:end + 1 + size], None
-        pos = end + 1 + size + 1
+        yield path, out[end + 1:stop], None
+        pos = stop + 1
+    if pos != len(out):
+        raise Usage("git-failed")
 
 
 # --------------------------------------------------------------------------
@@ -405,12 +413,12 @@ def lint(args) -> Report:
             if problem == "unreadable":
                 report.findings.append((path, 0, "unreadable"))
                 return
-            if problem is not None:
-                report.skipped[problem] += 1
-                return
-            hits = scan_bytes(data, terms)
+            hits = scan_bytes(data, terms) if problem is None else None
             if hits is None:
-                report.skipped["binary"] += 1
+                reason = problem or "binary"
+                report.skipped[reason] += 1
+                if args.fail_on_skip:
+                    report.findings.append((path, 0, "skipped-" + reason))
                 return
             report.scanned += 1
             results[path] = hits
@@ -509,6 +517,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("paths", nargs="*", help="files or folders to scan instead")
     parser.add_argument("--staged", action="store_true",
                         help="scan staged blobs (for a pre-commit hook)")
+    parser.add_argument("--fail-on-skip", action="store_true",
+                        help="report each skipped file as a finding (exit 1)")
     parser.add_argument("--root", default=".", help="repo folder (default: .)")
     parser.add_argument("--deny-file", metavar="PATH",
                         help=f"local deny-list (default: {DENY_FILE} at the repo root)")

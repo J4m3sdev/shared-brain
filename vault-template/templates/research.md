@@ -5,6 +5,9 @@ updated: "{{date:YYYY-MM-DD}}"
 type: research
 category: research
 tags: []
+aliases: []
+summary: null
+evidence_as_of: null
 ---
 
 # {{title}}

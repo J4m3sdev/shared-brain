@@ -5,6 +5,9 @@ updated: "{{date:YYYY-MM-DD}}"
 type: decision
 category: decisions
 tags: []
+aliases: []
+summary: null
+evidence_as_of: null
 ---
 
 # {{title}}

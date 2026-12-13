@@ -200,6 +200,21 @@ class RefusalTests(Base):
             with self.subTest(over=over):
                 self.assert_refused(self.args(**over), rule)
 
+    def test_title_cannot_mask_an_empty_body(self):
+        body_file = Path(self.base, "empty.md")
+        body_file.write_bytes(b"")
+        for args in ({"body": ""}, {"body": " \n\u00a0"}, {"body": "\ufeff\n"},
+                     {"body": " \ufeff\n"}, {"body": "\u200b\u2060"},
+                     {"body-file": str(body_file)}):
+            with self.subTest(args=args):
+                self.assert_refused(self.args(title="Acme", **args), "[empty-body]")
+        before = self.listing()
+        args = self.args(title="Acme", **{"body-file": "-"})
+        code, out, _ = run_cli(TOOL, *args, "--dry-run", stdin=b"\t\n")
+        self.assertEqual(code, 1)
+        self.assertIn("[empty-body]", out)
+        self.assertEqual(self.listing(), before)
+
     def test_non_utf8_body_file(self):
         body_file = os.path.join(self.base, "body.md")
         Path(body_file).write_bytes(b"- caf\xe9 claim (reported_claim, chat)\n")

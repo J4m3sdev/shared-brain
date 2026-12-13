@@ -16,7 +16,7 @@ Pick **one machine that owns canonical writes**: the publisher machine. Only tha
 
 | Machine | Runs | Writes |
 | --- | --- | --- |
-| Publisher machine (one) | the curator, `tools/brain_publish.py`, `tools/brain_validate.py` | proposals in `intake/proposals/`, canonical notes, `_index/`, `_meta/publish-ledger.jsonl`, `intake/RECEIPTS.md`, proposal `status:` lines |
+| Publisher machine (one) | the curator, `tools/brain_publish.py`, `tools/brain_validate.py` | proposals in `intake/proposals/`, canonical notes, `_index/`, `_meta/publish-ledger.jsonl`, `_meta/publish-holds.jsonl`, `intake/RECEIPTS.md`, proposal `status:` lines |
 | Agent machines | agents, `tools/brain_new_intake.py` | new files in `intake/` only |
 | Your other devices | Obsidian, for reading | nothing, or new intake notes; approve held proposals on the publisher machine |
 
@@ -34,7 +34,7 @@ Agents on synced machines only ever create new files in `intake/`, through `tool
    ```
 
 2. Open `~/my-brain` in Obsidian and connect it to a new remote vault in the Sync settings. If Sync offers end-to-end encryption with your own password, use it: intake notes can hold work context.
-3. In the Sync settings, check which file types and folders are synced, on every device. The vault needs more than Markdown: `_meta/publisher-config.json` and `_meta/publish-ledger.jsonl` are not `.md` files. The config must reach every machine: without it the validator reports `config-missing` (and every operation as not writable), so an agent machine's copy fails `--strict`. The ledger is only read on the publisher machine, but a copy elsewhere is a useful backup. If your settings leave out other file types, turn them on.
+3. In the Sync settings, check which file types and folders are synced, on every device. The vault needs more than Markdown: `_meta/publisher-config.json`, `_meta/publish-ledger.jsonl` and `_meta/publish-holds.jsonl` are not `.md` files. The config must reach every machine: without it the validator reports `config-missing` (and every operation as not writable), so an agent machine's copy fails `--strict`. The ledger is only read on the publisher machine, but a copy elsewhere is a useful backup. If your settings leave out other file types, turn them on.
 4. On each agent machine, connect a sync client to the same remote vault, into a local folder such as `~/my-brain`, and wait until the first sync has finished. Then validate that copy, so you know the agent sees a complete vault.
 5. Point the agents at the vault ([agent-hosts.md](agent-hosts.md)) and schedule the curator and the publisher on the publisher machine.
 
@@ -84,4 +84,4 @@ Sync is not a backup on its own: a deletion or a bad edit syncs too.
   ```
 
   Intake notes created after the snapshot can be copied back in from the agent machines: names never collide, and the curator treats them as new.
-- **Never hand-edit the ledger.** A line that is not a complete valid record makes the publisher refuse every run (`ledger-invalid`). Restore a known-good copy instead.
+- **Never hand-edit the ledger** or the hold memory `_meta/publish-holds.jsonl`. A line that is not a complete valid record makes the publisher refuse every run (`ledger-invalid`, `holds-invalid`). Restore a known-good copy of both instead. Deleting a `held` line does not lift a hold: the other file still has it.

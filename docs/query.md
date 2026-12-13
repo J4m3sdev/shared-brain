@@ -55,6 +55,32 @@ Titles, aliases, filenames and lookup terms can use bare dotted product or domai
 names. URL schemes, explicit links, contact details and private addresses are still
 screened. Use plain prose without domain names in summaries.
 
+## Prepare a note for lookup
+
+The canonical note templates start with `aliases: []`, `summary: null` and
+`evidence_as_of: null`. Leave unknown values unset. When the curator has a dated
+source, include the reviewed fields in the proposal for the note. For example,
+the frontmatter for `projects/alpha.md` could look like this.
+
+```yaml
+---
+title: Acme launch
+date: 2026-01-05
+type: project
+category: projects
+aliases: ["Studio Alpha"]
+summary: "The staging site is waiting for a contact form check."
+evidence_as_of: 2026-01-15
+status: active
+verification_state: verified_direct
+---
+```
+
+Use the date of the evidence supporting the summary. Never substitute the note's
+creation or edit date. Keep the source in the note itself. Existing notes without
+these fields still work for basic lookups. With `--max-age-days`, a missing or old
+evidence date returns `STALE` even immediately after a rebuild.
+
 ## Rebuild and look up
 
 ```sh

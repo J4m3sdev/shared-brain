@@ -417,6 +417,163 @@ class GitSyncTests(unittest.TestCase):
         self.assertEqual(self.git(self.a, "log", "--format=%s").stdout.splitlines(),
                          ["Start the shared-brain vault"])
 
+    def test_publisher_refuses_unscanned_attachments(self):
+        start = self.remote_log()
+        head = self.git(self.a, "rev-parse", "HEAD").stdout
+        for content in (b"Acme\x00diagram", b"x" * (bv.MAX_FILE_BYTES + 1)):
+            with self.subTest(size=len(content)):
+                (self.a / "diagram.bin").write_bytes(content)
+                done = self.run_doc(PUBLISHER, self.a, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("skipped 1", done.stderr)
+                self.assertEqual(self.git(self.a, "rev-parse", "HEAD").stdout, head)
+                self.assertEqual(self.remote_log(), start)
+                self.git(self.a, "restore", "--staged", "diagram.bin")
+
+    def test_publisher_does_not_push_unchecked_local_history(self):
+        start = self.remote_log()
+        (self.a / "diagram.bin").write_bytes(b"Acme\x00diagram")
+        self.git(self.a, "add", "diagram.bin")
+        self.git(self.a, "commit", "-q", "-m", "Unreviewed attachment")
+        done = self.run_doc(PUBLISHER, self.a, check=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("unpushed commits", done.stderr)
+        self.assertEqual(self.remote_log(), start)
+
+    def test_agent_refuses_a_filtered_commit_even_when_git_reports_a_clean_tree(self):
+        start = self.remote_log()
+        note = self.intake(self.b, EID_B, "coder")
+        (self.b / ".git/info/attributes").write_text(note + " filter=acme\n", encoding="utf-8")
+        self.git(self.b, "config", "filter.acme.clean", "cat; printf '\\000'")
+        self.git(self.b, "add", note)
+        self.git(self.b, "commit", "-qm", "intake: local note")
+        self.assertIn("\x00", self.git(self.b, "show", "HEAD:" + note).stdout)
+        self.assertNotIn(b"\x00", (self.b / note).read_bytes())
+        self.assertEqual(self.git(self.b, "status", "--porcelain").stdout, "")
+        done = self.run_doc(AGENT, self.b, check=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("differs from the committed bytes", done.stderr)
+        self.assertEqual(self.remote_log(), start)
+
+    def test_scripts_do_not_push_local_tags_with_the_checked_commit(self):
+        for marker, clone, eid in ((AGENT, self.b, EID_B), (PUBLISHER, self.a, EID_A)):
+            with self.subTest(marker=marker):
+                self.git(clone, "config", "push.followTags", "true")
+                self.git(clone, "tag", "-a", "local", "-m", "Local annotation")
+                note = self.intake(clone, eid, "coder")
+                self.run_doc(marker, clone)
+                self.git(self.remote, "show", "main:" + note)
+                self.assertEqual(self.git(self.remote, "tag", "--list").stdout, "")
+
+    def test_history_read_errors_stop_the_agent(self):
+        start = self.remote_log()
+        self.intake(self.b, EID_A, "coder")
+        self.git(self.b, "add", "intake")
+        self.git(self.b, "commit", "-qm", "intake: new notes")
+        wrapper = self.base / "git"
+        wrapper.write_text('#!/bin/sh\n[ "$1" != "$FAIL_COMMAND" ] || exit 2\n'
+                           'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o700)
+        for command in ("rev-parse", "rev-list", "log"):
+            with self.subTest(command=command), mock.patch.dict(
+                os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"],
+                REAL_GIT=GIT, FAIL_COMMAND=command
+            ):
+                done = self.run_doc(AGENT, self.b, check=False)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("brain-sync: refusing:", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_history_read_errors_stop_the_publisher(self):
+        # Issue #5 item 8: a failed history read stops the publisher script with a
+        # brain-sync message before the push, never as matching history.
+        start = self.remote_log()
+        self.intake(self.a, EID_A, "coder")  # something to publish and commit
+        wrapper = self.base / "git"
+        wrapper.write_text('#!/bin/sh\n[ "$1" != "$FAIL_COMMAND" ] || exit 2\n'
+                           'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o700)
+        for command, why in (("rev-parse", "cannot read the upstream branch"),
+                             ("rev-list", "cannot check the commit's history")):
+            with self.subTest(command=command), mock.patch.dict(
+                os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"],
+                REAL_GIT=GIT, FAIL_COMMAND=command
+            ):
+                done = self.run_doc(PUBLISHER, self.a, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn(f"brain-sync: {why}; nothing pushed", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_scripts_never_commit_a_staged_file_the_privacy_hook_skips(self):
+        # Issue #5 item 7: a privacy hook lints staged files but skips a binary one; the
+        # scripts lint the staged files with --fail-on-skip before committing, so such a
+        # file stops them with nothing committed (it stays staged) and nothing pushed.
+        hook = self.base / "no-hooks" / "pre-commit"
+        hook.write_text('#!/bin/sh\nexec python3 "$LINT" --root "$(git rev-parse'
+                        ' --show-toplevel)" --staged\n', encoding="utf-8")
+        hook.chmod(0o700)
+        os.environ["LINT"] = str(ROOT / "tools" / "brain_lint_privacy.py")
+        start = self.remote_log()
+        cases = ((AGENT, self.b, "intake/2026-01-15-" + EID_B + "-coder.md"),
+                 (PUBLISHER, self.a, "diagram.bin"))
+        for marker, clone, name in cases:
+            with self.subTest(marker=marker):
+                if marker == AGENT:
+                    note = self.intake(clone, EID_B, "coder")
+                    with open(clone / note, "a", encoding="utf-8") as f:
+                        f.write("- Binary\x00tail. (reported_claim, chat)\n")
+                else:
+                    self.intake(clone, EID_A, "coder")
+                    (clone / name).write_bytes(b"Acme\x00diagram")
+                head = self.git(clone, "rev-parse", "HEAD").stdout
+                self.git(clone, "add", "--", name)
+                hooked = subprocess.run(["sh", str(hook)], cwd=clone, capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(hooked.returncode, 0, hooked.stderr)  # the hook skips it
+                self.assertIn("skipped 1", hooked.stderr)
+                if marker == PUBLISHER:  # its own `git pull` needs a clean index first
+                    self.git(clone, "restore", "--staged", "--", name)
+                done = self.run_doc(marker, clone, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("skipped 1", done.stderr)
+                self.assertEqual(self.git(clone, "rev-parse", "HEAD").stdout, head)
+                staged = self.git(clone, "diff", "--cached", "--name-only").stdout.split()
+                self.assertIn(name, staged)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_commit_hook_cannot_add_unscanned_files_to_a_push(self):
+        start = self.remote_log()
+        hook = self.base / "no-hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nprintf 'Acme\\000diagram' > diagram.bin\n"
+                        "git add -- diagram.bin\n", encoding="utf-8")
+        hook.chmod(0o700)
+        for marker, clone in ((AGENT, self.b), (PUBLISHER, self.a)):
+            with self.subTest(marker=marker):
+                self.intake(clone, EID_A, "coder")
+                done = self.run_doc(marker, clone, check=False)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("scanned tree", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+                retry = self.run_doc(marker, clone, check=False)
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertEqual(self.remote_log(), start)
+
+    def test_agent_checks_event_ids_after_rebase_and_on_retry(self):
+        original = self.intake(self.a, EID_A, "coder")
+        retry = self.intake(self.b, EID_A, "scheduler")
+        self.assert_strict(self.a)
+        self.assert_strict(self.b)
+        self.run_doc(AGENT, self.a)
+        start = self.remote_log()
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                done = self.run_doc(AGENT, self.b, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("duplicate-event-id", done.stderr)
+                self.assertEqual(self.remote_log(), start)
+                self.assertTrue((self.b / original).is_file())
+                self.assertTrue((self.b / retry).is_file())
+
     def test_concurrent_intake_never_conflicts(self):
         notes = {self.a: self.intake(self.a, EID_A, "scheduler"),
                  self.b: self.intake(self.b, EID_B, "coder")}

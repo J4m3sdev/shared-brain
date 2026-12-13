@@ -28,7 +28,7 @@ EID = "0f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f"
 EID2 = "1f8c1e2a-3b4d-4c5e-8f60-7a8b9c0d1e2f"
 PROJECT = "projects/example-acme-website.md"
 MARK = "zqxmarker"
-BOOKKEEPING = {bp.LEDGER, bp.RECEIPTS}
+BOOKKEEPING = {bp.LEDGER, bp.RECEIPTS, bp.HOLDS}
 POSIX = os.name != "nt"
 NOTE = ("---\ntitle: Acme launch plan\ndate: 2026-01-16\ntype: project\ncategory: projects\n"
         "---\n\n# Acme launch plan\n\nLaunch steps for `www.example.test`. " + MARK + "\n")
@@ -94,9 +94,12 @@ class Vault(unittest.TestCase):
             name = INTAKE_NAME.replace(EID, eid)
             lines += [f"  - event_id: {eid}", f"    intake_path: intake/{name}",
                       f'    source_sha256: "{source_sha or sha(self.read("intake/" + name))}"']
-        ops = [dict(op, expected_sha256=None if op["op"] == "create_file"
-                    else op.get("expected_sha256", self.target_hash(op["path"])))
-               for op in ops]
+        ops = [dict(op) for op in ops]
+        for op in ops:
+            if op["op"] == "create_file":
+                op["expected_sha256"] = None
+            elif "expected_sha256" not in op:
+                op["expected_sha256"] = self.target_hash(op["path"])
         holds = ("\n## Review Holds\n\n- Rewrites existing text, so a human must approve.\n"
                  if mode == "review_hold" else "")
         text = (f"---\nschema_version: 1\nproposal_id: {pid}\n"
@@ -390,6 +393,50 @@ class IndexTests(Vault):
 
 
 class DryRunTests(Vault):
+    def test_preview_rolls_back_bad_targets_before_trying_the_same_event(self):
+        path = "projects/launch/new.md"
+        create = {"op": "create_file", "path": path, "content": NOTE}
+        first = self.proposal("acme-first", [
+            APPEND, dict(create, content=NOTE + "\n[[projects/missing]]\n")])
+        second = self.proposal("acme-second", [APPEND, create])
+        before = snapshot(self.vault)
+        with mock.patch.object(bp.Journal, "__init__", side_effect=AssertionError("disk")), \
+                mock.patch.object(bp, "append_ledger", side_effect=AssertionError("append")):
+            code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 1)
+        self.assertEqual(preview[first]["status"], "audit_failed")
+        self.assertIn({"rule": "broken-link", "op": None}, preview[first]["findings"])
+        self.assertEqual(preview[second]["status"], "applied")
+        self.assertEqual(self.results()[1], preview)
+        self.assertEqual(self.read(path), NOTE.encode())
+
+    def test_preview_sees_new_directories_and_links_in_later_proposals(self):
+        create = {"op": "create_file", "path": "projects/launch/new.md", "content": NOTE}
+        first = self.proposal("acme-first", [create])
+        second = self.proposal("acme-second", [
+            dict(APPEND, text="- See [[projects/launch/new]].")], events=(EID2,))
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "render_index", wraps=bp.render_index) as render:
+            code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 0)
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual([preview[p]["status"] for p in (first, second)], ["applied"] * 2)
+        self.assertEqual(self.results()[1], preview)
+
+    def test_preview_detects_a_new_file_blocking_another_target_directory(self):
+        create = {"op": "create_file", "path": "projects/new.md", "content": NOTE}
+        self.proposal("acme-first", [create])
+        self.proposal("acme-second", [dict(create, path="projects/new.md/other.md")],
+                      events=(EID2,))
+        before = snapshot(self.vault)
+        code, preview, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 1)
+        self.assertEqual([r["status"] for r in preview.values()], ["audit_failed"] * 2)
+        self.assertEqual(self.results()[1], preview)
+
     def test_dry_run_writes_nothing(self):
         applied = self.proposal("acme-first", [
             {"op": "create_file", "path": "projects/acme-launch.md", "content": NOTE}, APPEND])
@@ -402,10 +449,63 @@ class DryRunTests(Vault):
         self.assertTrue(data["dry_run"])
         self.assertEqual(code, 1)
         self.assertEqual({k: v["status"] for k, v in results.items()},
-                         {applied: "applied", held: "held", stale: "stale_hash"})
+                         {applied: "applied", held: "stale_hash", stale: "stale_hash"})
+        self.assertEqual(results[held]["findings"], [{"rule": "expected-hash-mismatch", "op": 0}])
+        self.assertEqual(self.results("--dry-run", "--proposal", held)[1][held]["status"],
+                         "held")
         code, out, err = self.publish("--dry-run")
         self.assertEqual(snapshot(self.vault), before)
         self.assertIn("dry run:", err)
+        self.assertEqual(self.results()[1], results)
+
+    def test_preview_uses_new_target_for_a_later_edit(self):
+        path = "projects/new.md"
+        create = {"op": "create_file", "path": path, "content": NOTE}
+        first = self.proposal("acme-first", [create])
+        second = self.proposal("acme-second", [dict(APPEND, path=path, expected_sha256=sha(NOTE),
+                                                    heading="# Acme launch plan")], events=(EID2,))
+        before = snapshot(self.vault)
+        code, results, _ = self.results("--dry-run")
+        self.assertEqual(snapshot(self.vault), before)
+        self.assertEqual(code, 0)
+        self.assertEqual([results[r]["status"] for r in (first, second)], ["applied", "applied"])
+        self.assertEqual(self.results()[1], results)
+        self.assertIn(APPEND["text"].encode(), self.read(path))
+
+    def test_preview_does_not_apply_held_edits(self):
+        first = self.proposal("acme-first", [REPLACE], mode="review_hold")
+        create = {"op": "create_file", "path": "projects/new.md", "content": NOTE}
+        second = self.proposal("acme-second", [create], events=(EID2,))
+        # The same target as the held proposal, but no shared event: held until that
+        # hold is resolved.
+        eid3 = EID.replace("0f8c", "2f8c")
+        self.write("intake/" + INTAKE_NAME.replace(EID, eid3), self.intake.replace(EID, eid3))
+        third = self.proposal("acme-third", [APPEND], events=(eid3,))
+        preview = self.results("--dry-run")[1]
+        self.assertEqual(preview[first]["status"], "held")
+        self.assertEqual(preview[second]["status"], "applied")
+        self.assertEqual((preview[third]["status"], preview[third]["findings"]),
+                         ("held", [{"rule": "hold-overlaps-held", "op": None}]))
+        self.assertEqual(self.results()[1], preview)
+
+    def test_preview_catches_competing_creates(self):
+        create = {"op": "create_file", "path": "projects/new.md", "content": NOTE}
+        self.proposal("acme-first", [create])
+        second = self.proposal("acme-second", [create], events=(EID2,))
+        code, results, _ = self.results("--dry-run")
+        self.assertEqual(code, 1)
+        self.assertEqual(results[second]["findings"], [{"rule": "create-exists", "op": 0}])
+        self.assertEqual(self.results()[1], results)
+
+    def test_preview_carries_a_hold_across_revisions(self):
+        first = self.proposal("acme-update", [REPLACE], mode="review_hold")
+        Path(self.path(first)).rename(self.path(first.replace("2026-01-16", "2026-01-15")))
+        second = self.proposal("acme-update", [APPEND], events=(EID2,))
+        preview = self.results("--dry-run")[1]
+        self.assertEqual(preview[second]["status"], "held")
+        self.assertEqual(preview[second]["findings"], [{"rule": "hold-after-hold", "op": None}])
+        self.assertEqual(self.ledger(), [])
+        self.assertEqual(self.results()[1], preview)
 
 
 class OutputTests(Vault):
@@ -473,6 +573,58 @@ class ExitCodeTests(Vault):
 
 
 class LedgerTests(Vault):
+    def test_full_ledger_refuses_before_mutating_any_proposal(self):
+        self.proposal("acme-first", [APPEND])
+        held = self.proposal("acme-held", [REPLACE], mode="review_hold", events=(EID2,))
+        self.assertEqual(self.publish("--proposal", held)[0], 0)
+        # Leave just one byte. Count original bytes, including legal JSON whitespace.
+        raw = self.read(bp.LEDGER)
+        self.write(bp.LEDGER, " " * 256 + raw.decode())
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "MAX_LEDGER_BYTES", len(raw) + 257):
+            for args in ((), ("--dry-run",), ("--proposal", held, "--approve", "acme-held",
+                                               "--approved-by", "alex")):
+                with self.subTest(args=args):
+                    code, results, data = self.results(*args)
+                    self.assertEqual((code, results), (2, {}))
+                    self.assertEqual([f["rule"] for f in data["findings"]], ["ledger-full"])
+                    self.assertEqual(snapshot(self.vault), before)
+            self.assertEqual(self.publish("--proposal", held)[0], 0)  # no new receipt
+
+    def test_one_receipt_fits_exactly_then_next_proposal_waits(self):
+        first = self.proposal("acme-one", [APPEND])
+        second = self.proposal("acme-two", [REPLACE], mode="review_hold", events=(EID2,))
+        # Measure a real applied receipt in an independent copy.
+        copy = os.path.join(self.base, "copy")
+        shutil.copytree(self.vault, copy)
+        with mock.patch.object(self, "vault", copy):
+            self.assertEqual(self.publish("--proposal", first)[0], 0)
+            limit = len(self.read(bp.LEDGER))
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "MAX_LEDGER_BYTES", limit):
+            for args in (("--dry-run",), ()):
+                code, results, data = self.results(*args)
+                self.assertEqual(code, 2)
+                self.assertEqual(list(results), [first])
+                self.assertEqual(results[first]["status"], "applied")
+                self.assertEqual(data["findings"][0]["rule"], "ledger-full")
+                if args:
+                    self.assertEqual(snapshot(self.vault), before)
+            self.assertEqual(len(self.read(bp.LEDGER)), limit)
+            self.assertEqual(self.read(second), before[second])
+            self.assertIn(EID.encode(), self.read(bp.RECEIPTS))
+            self.assertEqual(self.publish("--proposal", first)[0], 0)
+            self.assertEqual(self.results()[2]["findings"][0]["rule"], "ledger-full")
+
+    def test_held_proposal_stays_pending_if_receipt_would_not_fit(self):
+        self.proposal("acme-review", [REPLACE], mode="review_hold")
+        before = snapshot(self.vault)
+        with mock.patch.object(bp, "MAX_LEDGER_BYTES", 1):
+            code, results, data = self.results()
+        self.assertEqual((code, results), (2, {}))
+        self.assertEqual(data["findings"][0]["rule"], "ledger-full")
+        self.assertEqual(snapshot(self.vault), before)
+
     def test_ledger_is_append_only(self):
         self.proposal("acme-one", [dict(APPEND, expected_sha256="d" * 64)])
         self.publish()

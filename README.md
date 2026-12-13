@@ -64,6 +64,7 @@ tools/               stdlib-only Python tools
   brain_validate.py    the validator
   brain_new_intake.py  writes one valid intake note, create-only
   brain_publish.py     applies proposals: the only writer of canonical notes
+  brain_query.py       indexes approved metadata for local lookup
   brain_lint_privacy.py  repo-wide privacy lint
   pre-commit-hook.sh   opt-in git pre-commit hook that runs the privacy lint
 skill/               the portable `brain` skill (SKILL.md) and per-host setup notes
@@ -102,9 +103,11 @@ python3 tools/brain_publish.py --vault ~/my-brain --dry-run   # report, write no
 python3 tools/brain_publish.py --vault ~/my-brain              # apply what may be applied
 python3 tools/brain_publish.py --vault ~/my-brain --proposal intake/proposals/<file>.md \
     --approve <proposal_id> --approved-by alex                # approve one held proposal
+python3 tools/brain_publish.py --vault ~/my-brain --reconcile <proposal_id> \
+    --approved-by alex                                        # resolve an integrity hold
 ```
 
-The publisher processes every `pending` or `held` proposal in `intake/proposals/`. It applies the ones the config allows without a human, holds the rest until someone approves each one with `--proposal <file> --approve <proposal_id>` (the approval covers the bytes that were held; a changed proposal must be held again first), regenerates the touched `_index/` files, and appends one receipt per proposal to `_meta/publish-ledger.jsonl` (mirrored in `intake/RECEIPTS.md`). Each apply is checked by the validator before and after; any new finding rolls it back. It sets each proposal's `status:` line: `applied`, `held`, or `rejected` for a proposal that was stale, invalid, a duplicate or failed, so the curator proposes those events again. Exit code 0 means everything was applied, held or skipped; 1 means a proposal failed; 2 means a usage, config, lock, ledger or internal error, or a rollback that left a file for a human to check. It needs a POSIX system (on Windows it refuses to run). Details: [docs/publisher.md](docs/publisher.md).
+The publisher processes every `pending` or `held` proposal in `intake/proposals/`. It applies the ones the config allows without a human, holds the rest until someone approves each one with `--proposal <file> --approve <proposal_id>` (the approval covers the bytes that were held; a changed proposal must be held again first; a renamed or re-numbered copy of a held proposal, or any proposal sharing its source events or target files, is held too), regenerates the touched `_index/` files, and appends one receipt per proposal to `_meta/publish-ledger.jsonl` (mirrored in `intake/RECEIPTS.md`). Each apply is checked by the validator before and after; any new finding rolls it back. It sets each proposal's `status:` line: `applied`, `held`, or `rejected` for a proposal that was stale, invalid, a duplicate or failed, so the curator proposes those events again. Exit code 0 means everything was applied, held or skipped; 1 means a proposal failed; 2 means a usage, config, lock, ledger or internal error, or a rollback that left a file for a human to check. `--approve` clears only reviewable holds. An integrity hold (`hold-unrecorded-applied`: the ledger and the proposal files disagree about what was applied) is resolved only with `--reconcile`, which binds the orphaned applied record to its proposal file after checking its hash, or with `--supersede` marks it superseded; it publishes nothing. It needs a POSIX system (on Windows it refuses to run). Details: [docs/publisher.md](docs/publisher.md).
 
 ## Privacy lint
 
@@ -122,10 +125,11 @@ It scans the repo with the validator's privacy patterns, plus an optional git-ig
 - **The intake writer** (`tools/brain_new_intake.py`): creates one valid intake note, create-only.
 - **The publisher** (`tools/brain_publish.py`): the only writer of canonical notes; applies proposals, holds the rest for a human's `--approve`, audits and rolls back, and records receipts.
 - **The privacy lint** (`tools/brain_lint_privacy.py`) with an opt-in pre-commit hook.
+- **Local lookup** (`tools/brain_query.py`) indexes selected notes by path, title, alias and file name. See [the query guide](docs/query.md) for access controls and evidence dates.
 - **The agent skill** (`skill/brain/SKILL.md`) with setup notes for Claude Code, Codex and other hosts, and **the curator prompt and checklist** (`curator/CURATOR.md`) with a starter proposal.
 - **Guides** for syncing with Obsidian Sync or a private git remote, and for connecting agent hosts (`docs/`).
 
-Intentionally not built: nothing runs the curator or the publisher automatically (you run them, or schedule them yourself); there is no vector search, no search index and no MCP server.
+**Intentionally not built** — There is no automatic runner for the curator or publisher, no vector search and no MCP server.
 
 ## What this is not
 
