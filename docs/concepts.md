@@ -50,7 +50,7 @@ Proposal operations may only target files inside the configured `writable_roots`
 
 ## Receipts
 
-`intake/RECEIPTS.md` is a log the publisher generates (a read-only mirror of the append-only ledger `_meta/publish-ledger.jsonl`), with one row per intake event: which intake note, the hash of its content when processed, the outcome, and the proposal it led to. Statuses: `applied`, `held`, `stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed`, `rejected` (a human turned a held proposal down). Writers check receipts to learn what happened to what they reported.
+`intake/RECEIPTS.md` is a log the publisher generates (a read-only mirror of the append-only ledger `_meta/publish-ledger.jsonl`), with one row per intake event: which intake note, the hash of its content when processed, the outcome, and the proposal it led to. Statuses: `applied`, `held`, `stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed`, `rejected` (a human turned a held proposal down: its events are not proposed again, and a proposal citing one is held, `hold-rejected-by-human`, until a human approves it). Writers check receipts to learn what happened to what they reported.
 
 ## Sync
 

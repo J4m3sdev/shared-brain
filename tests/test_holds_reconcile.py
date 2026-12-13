@@ -468,13 +468,13 @@ class RejectTests(StaleHoldTests):
         self.assertNotIn(held, [r["path"] for r in data["results"]])
         self.assert_valid()
 
-    def test_reject_lifts_the_event_hold_of_a_stale_proposal(self):
+    def test_reject_of_a_stale_proposal_keeps_its_events_turned_down(self):
         self.held_then_stale()
         code, data = self.run_json("--reject", "acme-held", *APPROVE)
         self.assertEqual((code, data["results"][0]["status"]), (0, "rejected"))
         again = self.proposal("acme-again", [HOLD_ONLY])
         code, data = self.run_json()
-        self.assertEqual(self.findings(data, again), ("applied", []))
+        self.assertEqual(self.findings(data, again), ("held", ["hold-rejected-by-human"]))
 
     def test_reject_refuses_unknown_and_non_held_ids(self):
         self.held_append("acme-held")

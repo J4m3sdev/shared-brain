@@ -32,7 +32,7 @@ Before a claim moves from intake into a note, the curator asks:
 | --- | --- |
 | project `status` | `active`, `paused`, `blocked`, `done`, `archived` |
 | `verification_state` and claim level | `reported_claim`, `verified_direct`, `contradiction` |
-| receipt status | `applied`, `held`, `stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed` |
+| receipt status | `applied`, `held`, `stale_hash`, `invalid`, `skipped_duplicate`, `audit_failed`, `apply_failed`, `rejected` |
 
 ## Publisher config
 

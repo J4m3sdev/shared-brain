@@ -74,8 +74,10 @@ following the config is your job.
 1. **Inputs.** List the intake notes in `intake/` (`YYYY-MM-DD-<uuid>-<agent>.md`). Skip a
    note only if its `event_id` is cited in the `source_events` of a proposal whose status is
    `pending`, `held` or `applied`, or has a row in `intake/RECEIPTS.md` with status
-   `applied`. Every other note is new, including one cited only by `rejected` proposals.
-   That is the dedupe by `event_id`.
+   `applied`, or whose latest row there is `rejected` with `rejected-by-human` (a human
+   turned that change down: never propose it again; the publisher would hold any proposal
+   citing it, `hold-rejected-by-human`). Every other note is new, including one cited only
+   by `rejected` proposals that a human did not reject. That is the dedupe by `event_id`.
 2. **Read each new note** and its frontmatter. Compute its `source_sha256`: the SHA-256 of
    the file's bytes as you read them (for example `sha256sum <file>`, or Python's `hashlib`).
 3. **Verify each claim** against its cited source (within the source access rules above) and
@@ -101,7 +103,9 @@ following the config is your job.
    itself and rejects such a proposal as `invalid` (rule `index-target`), although the
    validator does not flag it.
 8. **Stale or rejected proposals.** You never edit, re-status or delete an old proposal.
-   - A `rejected` proposal: its events count as new (step 1). Build a new proposal for them.
+   - A `rejected` proposal: its events count as new (step 1), unless a human rejected it
+     (`rejected-by-human` in its receipt): then leave its events alone. Otherwise build a
+     new proposal for them.
    - A `pending` or `held` proposal whose target changed after it was hashed (the validator
      reports `expected-hash-mismatch` on it): re-read the target and write a new proposal on
      the new bytes, citing the same events, unless a `pending`, `held` or `applied` proposal
@@ -159,4 +163,6 @@ is its commit marker; never edit it yourself.
   A proposal that was `held` before it was rejected keeps its source events held: a new
   proposal for them is `held` (`hold-overlaps-held`) until a human approves it. A receipt
   with status `rejected` and `rejected-by-human` is a human's decision against that
-  change: do not propose it again for those events.
+  change: do not propose it again for those events (step 1). The publisher holds any
+  proposal citing one of them (`hold-rejected-by-human`), whatever its `proposal_id`, until
+  a human approves that proposal.
